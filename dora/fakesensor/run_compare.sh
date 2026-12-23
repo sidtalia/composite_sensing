@@ -4,12 +4,12 @@
 # Each run writes OUT_DIR/<scenario>/<run>.npz (+ .log); compare.py then checks ros_a vs dora and ros_a vs ros_b.
 # Env: INSTALL (colcon install dir with mesh_pf_node + mesh_pf_dora), PYTHONPATH_DORA_IO (perception_models checkout).
 set -euo pipefail
-INPUTS=${1:?inputs}; MAP=${2:?map}; OUT=${3:?out}; SCENARIOS=${SCENARIOS:-tf pose}; RUNS=${RUNS:-ros_a dora ros_b}
+INPUTS=$(realpath "${1:?inputs}"); MAP=${2:?map}; OUT=${3:?out}; SCENARIOS=${SCENARIOS:-tf pose}; RUNS=${RUNS:-ros_a dora ros_b}
 S=$(cd "$(dirname "$0")" && pwd)
 : "${INSTALL:?INSTALL}" "${PYTHONPATH_DORA_IO:?PYTHONPATH_DORA_IO}"
 set +u; source /opt/ros/jazzy/setup.bash; source "$INSTALL/setup.bash"; set -u
 BIN=$INSTALL/composite_sensing/lib/composite_sensing
-mkdir -p "$OUT"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 for sc in $SCENARIOS; do
   D=$OUT/$sc; mkdir -p "$D"
   python3 -c "import sys, yaml, numpy as np; sys.path.insert(0, '$S'); import timeline as tl; \

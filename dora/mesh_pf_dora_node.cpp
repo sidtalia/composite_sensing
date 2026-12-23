@@ -397,12 +397,17 @@ public:
           pose7_to_ts(b["pose"].nd(), init_tf_parent_, init_tf_child_, is_static ? 0 : ns),
           "dora", is_static);
       }
-    } else if (id == "map_odom") {
-      on_map_odom_pose(pose7_to_tf(b["pose"].nd()));
-    } else if (id == "hunting") {
-      on_hunting(b["data"].boolean());
-    } else if (id == "trigger") {
-      reset_wait();
+    } else if (id == "map_odom" || id == "hunting" || id == "trigger") {
+      if (!wait_for_aruco_hunt_) {   // ROS subscribes to these three only when wait_for_aruco_hunt
+        return;
+      }
+      if (id == "map_odom") {
+        on_map_odom_pose(pose7_to_tf(b["pose"].nd()));
+      } else if (id == "hunting") {
+        on_hunting(b["data"].boolean());
+      } else {
+        reset_wait();
+      }
     } else if (id == "global_localization") {
       ensure_pf();
       pf_->global_init();
@@ -1109,12 +1114,25 @@ int main()
   std::string id;
   dm::Message msg;
   for (;;) {
-    const auto ev = io.next(&id, &msg);
+    dm::Node::Ev ev;
+    id.clear();
+    try {
+      ev = io.next(&id, &msg);
+    } catch (const dm::Error &) {
+      if (id != "tick") {        // dora/timer sends a bare (non-message) array; anything else is a bug
+        throw;
+      }
+      node.on_input(id, dm::Message{});
+      continue;
+    }
     if (ev == dm::Node::Ev::Stop) {
       break;
     }
     if (ev != dm::Node::Ev::Input) {
       continue;
+    }
+    if (id == "done") {          // test harness: the fake sensor is finished (dora/timer would keep us alive)
+      break;
     }
     node.on_input(id, msg);
   }

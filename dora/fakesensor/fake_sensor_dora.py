@@ -67,9 +67,12 @@ for step in tl.steps(inp, scenario):
                 r["map_odom"] = np.array([p[0], p[1], p[2], p[4], p[5], p[6], p[3]])
             elif ev["id"] == "status" and int(b["stamp_ns"]) == s:
                 break
+            else:
+                print(f"[fake_dora] scan {arg}: unmatched {ev['id']} stamp {int(b['stamp_ns'])} (cloud {s})", flush=True)
         results[s] = r
         if arg % 25 == 0:
             print(f"[fake_dora] scan {arg}: pose {'yes' if 'pose' in r else 'no'}", flush=True)
 
 tl.record(out, inp["cloud_stamp_ns"], results)
 print(f"[fake_dora] {out}: poses {sum(1 for r in results.values() if 'pose' in r)} / {len(results)}", flush=True)
+send("done", "empty", {"data": True})   # mesh_pf exits (its dora/timer input would otherwise keep the dataflow up)

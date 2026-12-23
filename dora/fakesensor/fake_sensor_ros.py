@@ -116,6 +116,14 @@ for k, step in enumerate(tl.steps(inp, a.scenario)):
         pub_clock.publish(Clock(clock=t_msg(now)))
         time.sleep(0.02)
         pub_hunt.publish(Bool(data=bool(arg)))
+        if not arg:
+            # Hunt done -> try_seed(now()) -> lookupTransform(seed TF, timeout 0.05 s). With use_sim_time a frozen
+            # /clock never lets that timeout expire, so the callback would block the executor until a later step moves
+            # the clock (live: 50 ms of wall time). Move sim time by 60 ms so it expires as it would live; the seed
+            # still uses the now() taken at callback entry.
+            time.sleep(0.05)
+            now += 60_000_000
+            pub_clock.publish(Clock(clock=t_msg(now)))
         time.sleep(0.2)
     elif kind == "map_odom":
         m = PoseStamped()
