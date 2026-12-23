@@ -94,6 +94,7 @@ private:
   double localize_hz_{10.0};
   int num_particles_{100000};
   int beam_samples_{64};
+  double max_ray_range_m_{50.0};
   bool global_init_on_start_{true};
   std::array<double, 6> init_bb_{-20, -20, 0, 20, 20, 2};
   std::array<double, 2> init_roll_{-0.7853981633974483, 0.7853981633974483};

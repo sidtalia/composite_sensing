@@ -33,6 +33,7 @@ void read_mushr_pf_params(std::string & pf_model, MushrPfParams & m, D d, I i, S
   m.sigma_hit_px = d("mushr_sigma_hit_px", m.sigma_hit_px);
   m.range_res_m = d("mushr_range_res_m", m.range_res_m);
   m.squash = d("mushr_squash", m.squash);
+  m.squash_ref_beams = d("mushr_squash_ref_beams", m.squash_ref_beams);
   m.beam_select = s("mushr_beam_select", m.beam_select);
   if (m.beam_select != "angular" && m.beam_select != "random") {
     m.beam_select = "angular";
@@ -46,6 +47,7 @@ void read_mushr_pf_params(std::string & pf_model, MushrPfParams & m, D d, I i, S
   m.conf_history = i("mushr_conf_history", m.conf_history);
   m.regions = i("mushr_regions", m.regions);
   m.regional_rounds = i("mushr_regional_rounds", m.regional_rounds);
+  m.global_regional = b("mushr_global_regional", m.global_regional);
 }
 
 }  // namespace composite_sensing

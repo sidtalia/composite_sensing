@@ -31,6 +31,8 @@ struct MushrPfParams
   double sigma_hit_px{8.0};     // SIGMA_HIT, in range bins
   double range_res_m{0.05};     // range bin (mushr: the occupancy map resolution)
   double squash{0.2};           // INV_SQUASH_FACTOR: weight = prod(p)^squash
+  /** > 0: exponent = squash * squash_ref_beams / beams (mushr_pf: ~60 rays), so sharpness does not grow with beams. */
+  double squash_ref_beams{0.0};
   /** Beam selection: "angular" (evenly spaced in azimuth x elevation; mushr: every k-th valid ray) or "random". */
   std::string beam_select{"angular"};
   /** Global init: drivable cells (down-cast hits on up-facing faces in init_bb) x headings, as mushr's free cells. */
@@ -45,6 +47,8 @@ struct MushrPfParams
   int conf_history{10};
   int regions{25};
   int regional_rounds{5};
+  /** Global init runs the regional search (mushr global_localization()) instead of one spread over init_bb. */
+  bool global_regional{false};
 };
 
 /** Pose of base_link in map (FLU / ROS REP-103). rotation = xyzw. */

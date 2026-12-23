@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 #include <string>
 
 #include "composite_sensing/mesh_localizer_backend.hpp"
@@ -20,6 +21,10 @@ public:
     double weight_ms{0};
     double localize_ms{0};
     size_t n_rays{0};
+    size_t n_beams{0};
+    /** mushr: log(mean squashed weight) / (squash * beams), the kidnap confidence. NaN for the mesh PF. */
+    double log_conf_per_beam{std::numeric_limits<double>::quiet_NaN()};
+    bool relocalizing{false};
   };
 
   virtual const std::string & raycast_backend_used() const = 0;

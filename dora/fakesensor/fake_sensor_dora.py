@@ -67,7 +67,7 @@ for step in tl.steps(inp, scenario):
                 p = np.asarray(b["pose"], np.float64)
                 r["map_odom"] = np.array([p[0], p[1], p[2], p[4], p[5], p[6], p[3]])
             elif ev["id"] == "status" and int(b["stamp_ns"]) == s:
-                st = {k: np.asarray(b[k], np.float64) for k in ("h_eig", "h_weak", "lever_m", "select_ms", "inliers",
+                st = {k: np.asarray(b[k], np.float64) for k in ("h_eig", "h_weak", "lever_m", "select_ms", "inliers", "conf", "reloc",
                                                                  "localize_ms") if k in b}
                 status[s] = st
                 break

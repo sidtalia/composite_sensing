@@ -87,12 +87,13 @@ SCENARIOS["tf_stable"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["param
 # Particle filter (random_device seeded, so not bitwise): the tf timeline with tracking_backend pf. pf_compare.py.
 SCENARIOS["pf"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["params"], "tracking_backend": "pf"}}
 
-
 def steps(inp, scenario):
     sc = SCENARIOS[scenario]
     seed = np.asarray(inp["seed_pose7"], np.float64) if "seed_pose7" in inp else IDENTITY
     pert = yaw_pose(0.3, -0.2, 0.0, np.deg2rad(4.0))
-    token = {"seed": seed, "seed_perturbed": compose(seed, pert)}
+    # Kidnapped: the seed moved 6 m / -4 m and turned 40 deg (in the odom frame).
+    token = {"seed": seed, "seed_perturbed": compose(seed, pert),
+             "seed_kidnapped": compose(seed, yaw_pose(6.0, -4.0, 0.0, np.deg2rad(40.0)))}
 
     def sub(v):
         return token[v] if isinstance(v, str) else v
@@ -163,3 +164,46 @@ SCENARIOS["track_handoff_mesh"] = {**SCENARIOS["track_handoff"], "params": {**SC
                                                                             **LIVE}}
 SCENARIOS["track_handoff_mushr"] = {**SCENARIOS["track_handoff_mesh"],
                                     "params": {**SCENARIOS["track_handoff_mesh"]["params"], **HOUND_MUSHR}}
+
+
+# ---- mushr PF: global init and kidnap recovery (bag 0830, prior frame; start base ~ (42.6, 94.1, 37.9)).
+def _bb(r, x=42.6, y=94.1):
+    return {"init_bb": {"xmin": x - r, "ymin": y - r, "zmin": 30.0, "xmax": x + r, "ymax": y + r, "zmax": 46.0}}
+
+
+_MUSHR = SCENARIOS["track_pf_mushr"]["params"]
+for _r in (10, 30):
+    for _n in (1024, 4096, 16384):
+        SCENARIOS[f"global_r{_r}_n{_n}"] = {
+            "params": {**_MUSHR, "init_from_tf": False, "wait_for_aruco_hunt": False, "global_init_on_start": True,
+                       "num_particles": _n, **_bb(_r)},
+            "start": [], "before_cloud": {}}
+_KD = {**_MUSHR, "mushr_kidnap_detect": True, "mushr_kidnap_log_conf_per_beam": -5.2, **_bb(22, 40.0, 86.0)}
+# Calibration (detection off): normal seed vs kidnapped seed, to read the confidence.
+SCENARIOS["kid_cal_ok"] = {**SCENARIOS["track"], "params": {**_MUSHR}}
+SCENARIOS["kid_cal_bad"] = {**SCENARIOS["track"], "params": {**_MUSHR}, "start": [("seed_tf", "seed_kidnapped")]}
+# Detection on: false alarms on a normal run; kidnapped from the start; re-seeded wrong at 60 s (aruco hunt path).
+SCENARIOS["kid_none"] = {**SCENARIOS["track"], "params": _KD}
+SCENARIOS["kid_start"] = {**SCENARIOS["track"], "params": _KD, "start": [("seed_tf", "seed_kidnapped")]}
+SCENARIOS["kid_mid"] = {"params": {**_KD, "init_from_tf": False, "wait_for_aruco_hunt": True,
+                                   "init_tf_parent": "aruco_map"},
+                        "start": [],
+                        "before_cloud": {2: [("hunting", True), ("map_odom", "seed")], 4: [("hunting", False)],
+                                         598: [("trigger", None)], 600: [("hunting", True), ("map_odom", "seed_kidnapped")],
+                                         602: [("hunting", False)]}}
+# Weight sharpness: "b60" = mushr's ~60 rays at squash 0.2; "ref60" = 1024 beams, squash scaled to 0.2 * 60 / beams.
+_SHARP = {"b60": {"beam_samples": 60}, "ref60": {"mushr_squash_ref_beams": 60.0}}
+for _k, _v in _SHARP.items():
+    for _r, _n in ((10, 1024), (10, 4096), (30, 4096)):
+        _g = SCENARIOS[f"global_r{_r}_n{_n}"]
+        SCENARIOS[f"global_r{_r}_n{_n}_{_k}"] = {**_g, "params": {**_g["params"], **_v}}
+    for _s in ("kid_cal_ok", "kid_cal_bad", "kid_none", "kid_start", "kid_mid"):
+        SCENARIOS[f"{_s}_{_k}"] = {**SCENARIOS[_s], "params": {**SCENARIOS[_s]["params"], **_v}}
+# Global init by regional search over the +-30 m box; kidnap runs with the threshold calibrated per sharpness.
+for _k in ("b60", "ref60"):
+    for _n in (1024, 4096):
+        _g = SCENARIOS[f"global_r30_n4096_{_k}"]
+        SCENARIOS[f"global_r30_n{_n}_{_k}_reg"] = {**_g, "params": {**_g["params"], "num_particles": _n,
+                                                                    "mushr_global_regional": True}}
+for _s in ("kid_none", "kid_start", "kid_mid"):
+    SCENARIOS[f"{_s}_ref60"]["params"]["mushr_kidnap_log_conf_per_beam"] = -5.5

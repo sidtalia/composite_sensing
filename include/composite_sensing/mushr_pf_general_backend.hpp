@@ -77,7 +77,7 @@ private:
   void build_table();
   void compute_permissible();
   void place_on_cells(const std::vector<Cell> & cells, size_t n);
-  void motion_update(double dt, const OdomDelta & odom);
+  void motion_update(double dt, const OdomDelta & odom, std::vector<Particle> & ps);
   size_t select_beams(const LidarFrame & cloud);
   void sensor_update(const LidarFrame & cloud);
   void resample();
@@ -105,6 +105,7 @@ private:
   double last_log_conf_{0.0};
   double last_log_conf_per_beam_{0.0};
   size_t last_beams_{0};
+  double squash_eff_{0.2};
 
   // Kidnapped detection + regional global localization (mushr_pf global_localization()).
   bool conf_update_{false};

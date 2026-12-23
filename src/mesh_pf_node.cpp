@@ -141,6 +141,7 @@ MeshLocalizerConfig MeshPfNode::fill_localizer_config() const
   mcfg.num_particles = num_particles_;
   mcfg.tracking_particles = tracking_particles_;
   mcfg.beam_samples = beam_samples_;
+  mcfg.max_ray_range_m = max_ray_range_m_;
   mcfg.localize_hz = localize_hz_;
   mcfg.global_init_on_start = false;
   mcfg.init_bb = init_bb_;
@@ -350,6 +351,7 @@ void MeshPfNode::declare_params()
   num_particles_ = declare_parameter<int>("num_particles", 100000);
   tracking_particles_ = declare_parameter<int>("tracking_particles", 10000);
   beam_samples_ = declare_parameter<int>("beam_samples", 64);
+  max_ray_range_m_ = declare_parameter<double>("max_ray_range_m", 50.0);
   global_init_on_start_ = declare_parameter<bool>("global_init_on_start", true);
   raycast_backend_ = declare_parameter<std::string>("raycast_backend", "auto");
   init_bb_ = {

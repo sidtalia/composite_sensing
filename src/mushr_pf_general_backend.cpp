@@ -220,6 +220,9 @@ void MushrPfGeneralBackend::global_init()
   conf_update_ = cfg_.mushr.kidnap_detect;
   conf_hist_.clear();
   last_stamp_ns_ = 0;
+  if (cfg_.mushr.global_regional) {
+    start_regional();  // mushr global_localization(): region by region, the best of each kept
+  }
 }
 
 void MushrPfGeneralBackend::seed_from_pose(
@@ -259,7 +262,7 @@ void MushrPfGeneralBackend::reset()
   last_stamp_ns_ = 0;
 }
 
-void MushrPfGeneralBackend::motion_update(double dt, const OdomDelta & odom)
+void MushrPfGeneralBackend::motion_update(double dt, const OdomDelta & odom, std::vector<Particle> & ps)
 {
   // mushr KinematicMotionModel.apply_motion_model(), once per VESC message. The odom delta over this scan is split
   // into k substeps; each gets: speed noise along the motion, steering noise as yaw (linearised at delta ~ 0:
@@ -283,7 +286,7 @@ void MushrPfGeneralBackend::motion_update(double dt, const OdomDelta & odom)
   std::normal_distribution<double> n01(0.0, 1.0);
   const double sv = cfg_.mushr.v_noise * dt_s;
   const double sd = cfg_.mushr.delta_noise / std::max(1e-6, cfg_.mushr.car_length);
-  for (auto & p : particles_) {
+  for (auto & p : ps) {
     for (int s = 0; s < k; ++s) {
       const Eigen::Vector3d d = dp_s + (sv * n01(rng_)) * u;
       const double yaw_n = d.norm() * sd * n01(rng_);
@@ -336,24 +339,33 @@ size_t MushrPfGeneralBackend::select_beams(const LidarFrame & cloud)
       el_hi = std::max(el_hi, el[j]);
     }
     const double el_span = std::max(1e-3, el_hi - el_lo);
-    const size_t n_el = std::max<size_t>(
-      1, static_cast<size_t>(std::lround(std::sqrt(static_cast<double>(want) * el_span / (2.0 * kPi)))));
-    const size_t n_az = std::max<size_t>(1, (want + n_el - 1) / n_el);
-    std::vector<long> first(n_el * n_az, -1);
-    for (size_t j = 0; j < valid.size(); ++j) {
-      size_t ie = static_cast<size_t>((el[j] - el_lo) / el_span * static_cast<double>(n_el));
-      size_t ia = static_cast<size_t>((az[j] + kPi) / (2.0 * kPi) * static_cast<double>(n_az));
-      ie = std::min(ie, n_el - 1);
-      ia = std::min(ia, n_az - 1);
-      long & f = first[ie * n_az + ia];
-      if (f < 0) {
-        f = static_cast<long>(valid[j]);
-      }
-    }
+    // The returns do not fill the az x el box evenly (sky, near-vertical gaps), so a grid of `want` cells leaves
+    // cells empty. Refine (x1.5 cells per pass) until at least `want` cells are occupied, then pick evenly below.
     std::vector<size_t> occ;
-    for (long f : first) {
-      if (f >= 0) {
-        occ.push_back(static_cast<size_t>(f));
+    std::vector<long> first;
+    for (double cells = static_cast<double>(want); ; cells *= 1.5) {
+      const size_t n_el = std::max<size_t>(
+        1, static_cast<size_t>(std::lround(std::sqrt(cells * el_span / (2.0 * kPi)))));
+      const size_t n_az = std::max<size_t>(1, static_cast<size_t>(std::ceil(cells / static_cast<double>(n_el))));
+      first.assign(n_el * n_az, -1);
+      for (size_t j = 0; j < valid.size(); ++j) {
+        size_t ie = static_cast<size_t>((el[j] - el_lo) / el_span * static_cast<double>(n_el));
+        size_t ia = static_cast<size_t>((az[j] + kPi) / (2.0 * kPi) * static_cast<double>(n_az));
+        ie = std::min(ie, n_el - 1);
+        ia = std::min(ia, n_az - 1);
+        long & f = first[ie * n_az + ia];
+        if (f < 0) {
+          f = static_cast<long>(valid[j]);
+        }
+      }
+      occ.clear();
+      for (long f : first) {
+        if (f >= 0) {
+          occ.push_back(static_cast<size_t>(f));
+        }
+      }
+      if (occ.size() >= want || occ.size() >= valid.size() || cells > 64.0 * static_cast<double>(want)) {
+        break;
       }
     }
     if (occ.size() > want) {
@@ -389,6 +401,10 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
   const auto t_fill0 = Clock::now();
   const size_t n_samp = select_beams(cloud);
   last_beams_ = n_samp;
+  // mushr: prod(p)^0.2 over ~60 rays. squash_ref_beams > 0 keeps that total sharpness at any beam count.
+  squash_eff_ = cfg_.mushr.squash_ref_beams > 0 && n_samp > 0
+    ? cfg_.mushr.squash * cfg_.mushr.squash_ref_beams / static_cast<double>(n_samp)
+    : cfg_.mushr.squash;
   if (n_samp == 0) {
     return;
   }
@@ -433,12 +449,12 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
         : max_px_;
       acc += log_table_[static_cast<size_t>(beam_r_bin_[s]) * static_cast<size_t>(bins_) + static_cast<size_t>(d)];
     }
-    lw[i] = cfg_.mushr.squash * acc;
+    lw[i] = squash_eff_ * acc;
     particles_[i].logw = lw[i];
   }
   const double lse = log_sum_exp(lw);
   last_log_conf_ = lse - std::log(static_cast<double>(n_part));  // log mean(weights) before normalising
-  last_log_conf_per_beam_ = last_log_conf_ / (cfg_.mushr.squash * static_cast<double>(n_samp));
+  last_log_conf_per_beam_ = last_log_conf_ / (squash_eff_ * static_cast<double>(n_samp));
   for (size_t i = 0; i < n_part; ++i) {
     particles_[i].weight = std::exp(lw[i] - lse);
   }
@@ -446,6 +462,8 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
   last_timing_.raycast_ms = ms(t_cast0, t_cast1);
   last_timing_.weight_ms = ms(t_cast1, Clock::now());
   last_timing_.n_rays = n_rays;
+  last_timing_.n_beams = n_samp;
+  last_timing_.log_conf_per_beam = last_log_conf_per_beam_;
 }
 
 void MushrPfGeneralBackend::resample()
@@ -556,7 +574,7 @@ void MushrPfGeneralBackend::start_regional()
   conf_hist_.clear();
   tracking_ = false;
   place_on_cells(regions_[0], static_cast<size_t>(std::max(1, cfg_.num_particles)));
-  std::fprintf(stderr, "[mesh_pf] mushr PF: KIDNAPPED -> regional global localization (%zu regions)\n", R);
+  std::fprintf(stderr, "[mesh_pf] mushr PF: regional global localization start (%zu regions)\n", R);
 }
 
 void MushrPfGeneralBackend::regional_step()
@@ -607,13 +625,19 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   }
   last_stamp_ns_ = cloud.timestamp_ns;
 
-  motion_update(dt, odom);
+  motion_update(dt, odom, particles_);
+  if (region_ >= 0 && !candidates_.empty()) {
+    // Survivors of earlier regions move with the robot while the search goes on (mushr keeps them frozen; fine for
+    // a parked car, stale for a moving one).
+    motion_update(dt, odom, candidates_);
+  }
   sensor_update(cloud);
   if (last_beams_ == 0) {
     return std::nullopt;
   }
   if (region_ >= 0) {
     regional_step();
+    last_timing_.relocalizing = region_ >= 0;
     last_timing_.localize_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return std::nullopt;
@@ -629,11 +653,12 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
     if (static_cast<int>(conf_hist_.size()) == std::max(1, cfg_.mushr.conf_history)) {
       const std::vector<double> h(conf_hist_.begin(), conf_hist_.end());
       const double avg = log_sum_exp(h) - std::log(static_cast<double>(h.size()));
-      if (avg / (cfg_.mushr.squash * static_cast<double>(last_beams_)) < cfg_.mushr.kidnap_log_conf_per_beam) {
+      if (avg / (squash_eff_ * static_cast<double>(last_beams_)) < cfg_.mushr.kidnap_log_conf_per_beam) {
         start_regional();
       }
     }
   }
+  last_timing_.relocalizing = region_ >= 0;
   last_timing_.localize_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return mean;
 }

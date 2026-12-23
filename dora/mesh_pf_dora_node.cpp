@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -462,7 +463,9 @@ private:
           {"h_eig", dm::arr_nd(st_.h_eig.data(), sizeof(st_.h_eig), {6}, "<f8")},
           {"h_weak", dm::arr_nd(st_.h_weak.data(), sizeof(st_.h_weak), {6}, "<f8")},
           {"lever_m", dm::arr_f64(st_.lever_m)},
-          {"select_ms", dm::arr_f64(st_.select_ms)}}));
+          {"select_ms", dm::arr_f64(st_.select_ms)},
+          {"conf", dm::arr_f64(st_.conf)},
+          {"reloc", dm::arr_f64(st_.reloc ? 1.0 : 0.0)}}));
   }
 
   // ---------------------------------------------------------------------------------------------- MeshPfNode logic
@@ -477,6 +480,7 @@ private:
     mcfg.num_particles = num_particles_;
     mcfg.tracking_particles = tracking_particles_;
     mcfg.beam_samples = beam_samples_;
+    mcfg.max_ray_range_m = max_ray_range_m_;
     mcfg.localize_hz = localize_hz_;
     mcfg.global_init_on_start = false;
     mcfg.init_bb = init_bb_;
@@ -561,6 +565,7 @@ private:
     num_particles_ = P_.i("num_particles", 100000);
     tracking_particles_ = P_.i("tracking_particles", 10000);
     beam_samples_ = P_.i("beam_samples", 64);
+    max_ray_range_m_ = P_.d("max_ray_range_m", 50.0);
     global_init_on_start_ = P_.b("global_init_on_start", true);
     raycast_backend_ = P_.s("raycast_backend", "auto");
     init_bb_ = {
@@ -979,6 +984,8 @@ private:
     auto pose = active_->localize(cloud, odom);
     std::string mode = "?";
     size_t inliers = 0;
+    double pf_conf = std::numeric_limits<double>::quiet_NaN();
+    bool pf_reloc = false;
     double localize_ms = 0.0;
     MicpLBackend::Timing mt{};
     if (const auto * micp = dynamic_cast<MicpLBackend *>(active_)) {
@@ -1000,21 +1007,24 @@ private:
       }
     } else if (const auto * pf_backend = dynamic_cast<ParticleFilterBackend *>(active_)) {
       const auto t = pf_backend->last_timing();
-      mode = pf_backend->tracking() ? "tracking" : "global";
+      mode = t.relocalizing ? "relocalizing" : (pf_backend->tracking() ? "tracking" : "global");
       localize_ms = t.localize_ms;
+      inliers = t.n_beams;
+      pf_conf = t.log_conf_per_beam;
+      pf_reloc = t.relocalizing;
       if (thr_infer_.ok(2000)) {
         LOG_INFO(
-          "mesh_pf infer: mode=%s pf_model=%s particles=%zu odom_tf=%d raycast=%.2fms "
+          "mesh_pf infer: mode=%s pf_model=%s particles=%zu beams=%zu conf=%.3f odom_tf=%d raycast=%.2fms "
           "fill=%.2fms weight=%.2fms localize=%.2fms rays=%zu backend=%s",
           mode.c_str(), pf_backend->model_name(),
-          pf_backend->particle_count(),
+          pf_backend->particle_count(), t.n_beams, t.log_conf_per_beam,
           odom.valid ? 1 : 0,
           t.raycast_ms, t.fill_ms, t.weight_ms, t.localize_ms, t.n_rays,
           pf_backend->raycast_backend_used().c_str());
       }
     }
     st_ = Status{true, pose && pose->valid, mode, inliers, localize_ms, mt.h_eig, mt.h_weak, mt.lever_m,
-                 mt.select_ms};
+                 mt.select_ms, pf_conf, pf_reloc};
     if (pose && pose->valid) {
       const int64_t stamp_out = stamp;
       publish_pose(*pose, stamp_out);
@@ -1122,6 +1132,7 @@ private:
   double localize_hz_{10.0};
   int num_particles_{100000};
   int beam_samples_{64};
+  double max_ray_range_m_{50.0};
   bool global_init_on_start_{true};
   std::array<double, 6> init_bb_{-20, -20, 0, 20, 20, 2};
   std::array<double, 2> init_roll_{-0.7853981633974483, 0.7853981633974483};
@@ -1187,6 +1198,8 @@ private:
     std::array<double, 6> h_weak{};   // eigenvector of the smallest
     double lever_m{0.0};
     double select_ms{0.0};
+    double conf{std::numeric_limits<double>::quiet_NaN()};  // mushr PF: log_conf_per_beam (kidnap confidence)
+    bool reloc{false};                                         // mushr PF: regional global localization running
   };
   Status st_{};
   int64_t now_ns_{0};
