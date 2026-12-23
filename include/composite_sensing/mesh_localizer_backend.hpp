@@ -9,6 +9,44 @@
 namespace composite_sensing
 {
 
+/**
+ * MushrPfGeneralBackend: mushr_pf's math, 6-DoF, odom-driven. Defaults = the mushr_pf constants. Node parameters are
+ * the field names with a "mushr_" prefix.
+ */
+struct MushrPfParams
+{
+  /** Motion substeps per second: mushr_pf runs its motion model on each VESC state message (vesc_driver: 50 Hz). */
+  double motion_hz{50.0};
+  double v_noise{0.4};          // KM_V_NOISE, m/s, along the direction of motion
+  double delta_noise{0.2};      // KM_DELTA_NOISE, rad of steering -> yaw noise |ds| * delta_noise / car_length
+  double car_length{0.33};      // car_length (wheelbase), m
+  double xy_fix_noise{0.03};    // KM_X/Y_FIX_NOISE, m, map frame, per substep
+  double theta_fix_noise{0.1};  // KM_THETA_FIX_NOISE, rad about map z, per substep
+  double z_fix_noise{0.03};     // 6-DoF extension (mushr is 2-D): m, per substep
+  double rp_fix_noise{0.01};    // 6-DoF extension: roll/pitch rad, per substep
+  double z_hit{0.80};
+  double z_short{0.1};
+  double z_max{0.05};
+  double z_rand{0.05};
+  double sigma_hit_px{8.0};     // SIGMA_HIT, in range bins
+  double range_res_m{0.05};     // range bin (mushr: the occupancy map resolution)
+  double squash{0.2};           // INV_SQUASH_FACTOR: weight = prod(p)^squash
+  /** Beam selection: "angular" (evenly spaced in azimuth x elevation; mushr: every k-th valid ray) or "random". */
+  std::string beam_select{"angular"};
+  /** Global init: drivable cells (down-cast hits on up-facing faces in init_bb) x headings, as mushr's free cells. */
+  double init_grid_m{0.25};
+  int init_headings{4};
+  double base_height_m{0.0};    // base_link above the ground
+  double init_max_slope_deg{30.0};
+  /** Kidnapped detection + regional global localization (in mushr_pf it only runs after a global localization). */
+  bool kidnap_detect{false};
+  /** Threshold on the moving mean of log(mean squashed weight) / (squash * beams): mushr's 1e-20 at 60 rays, 0.2. */
+  double kidnap_log_conf_per_beam{-3.8376};
+  int conf_history{10};
+  int regions{25};
+  int regional_rounds{5};
+};
+
 /** Pose of base_link in map (FLU / ROS REP-103). rotation = xyzw. */
 struct PoseMap
 {
@@ -89,6 +127,10 @@ struct MeshLocalizerConfig
   int micp_pool{4096};
   /** Rotation scale (m) for stable sampling and the Hessian report; <= 0: mean lever arm of the pool / inliers. */
   double micp_stable_length_m{0.0};
+
+  /** Particle filter math: "mesh" (ConstantTwistMeshPfBackend) or "mushr" (MushrPfGeneralBackend). */
+  std::string pf_model{"mesh"};
+  MushrPfParams mushr{};
 };
 
 /**

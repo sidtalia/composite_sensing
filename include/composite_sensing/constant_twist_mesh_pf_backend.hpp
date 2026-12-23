@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "composite_sensing/mesh_localizer_backend.hpp"
 #include "composite_sensing/mesh_raycaster.hpp"
+#include "composite_sensing/particle_filter_backend.hpp"
 
 namespace composite_sensing
 {
@@ -18,7 +18,7 @@ namespace composite_sensing
  * Motion: odom delta when tracking and OdomDelta is valid, otherwise
  * constant-twist from the filter mean (global, or tracking with odom off).
  */
-class ConstantTwistMeshPfBackend : public MeshLocalizerBackend
+class ConstantTwistMeshPfBackend : public ParticleFilterBackend
 {
 public:
   ConstantTwistMeshPfBackend();
@@ -35,21 +35,12 @@ public:
   std::optional<PoseMap> localize(
     const LidarFrame & cloud, const OdomDelta & odom) override;
 
-  const std::string & raycast_backend_used() const { return raycast_backend_used_; }
-  size_t triangle_count() const { return map_ ? map_->triangle_count() : 0; }
-  size_t particle_count() const { return particles_.size(); }
-  bool tracking() const { return tracking_; }
-
-  /** Last localize() wall times (ms). Raycast is the mesh matcher. */
-  struct Timing
-  {
-    double fill_ms{0};
-    double raycast_ms{0};
-    double weight_ms{0};
-    double localize_ms{0};
-    size_t n_rays{0};
-  };
-  Timing last_timing() const { return last_timing_; }
+  const std::string & raycast_backend_used() const override { return raycast_backend_used_; }
+  size_t triangle_count() const override { return map_ ? map_->triangle_count() : 0; }
+  size_t particle_count() const override { return particles_.size(); }
+  bool tracking() const override { return tracking_; }
+  Timing last_timing() const override { return last_timing_; }
+  const char * model_name() const override { return "mesh"; }
 
 private:
   struct Particle

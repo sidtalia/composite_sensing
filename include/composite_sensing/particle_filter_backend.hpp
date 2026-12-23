@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+#include "composite_sensing/mesh_localizer_backend.hpp"
+
+namespace composite_sensing
+{
+
+/** What the nodes need from a particle-filter backend (mesh PF or mushr PF general), besides localize(). */
+class ParticleFilterBackend : public MeshLocalizerBackend
+{
+public:
+  /** Last localize() wall times (ms). Raycast is the mesh matcher. */
+  struct Timing
+  {
+    double fill_ms{0};
+    double raycast_ms{0};
+    double weight_ms{0};
+    double localize_ms{0};
+    size_t n_rays{0};
+  };
+
+  virtual const std::string & raycast_backend_used() const = 0;
+  virtual size_t triangle_count() const = 0;
+  virtual size_t particle_count() const = 0;
+  virtual bool tracking() const = 0;
+  virtual Timing last_timing() const = 0;
+  /** Short name for logs: "mesh" or "mushr". */
+  virtual const char * model_name() const = 0;
+};
+
+}  // namespace composite_sensing

@@ -23,6 +23,7 @@
 #include "composite_sensing/constant_twist_mesh_pf_backend.hpp"
 #include "composite_sensing/mesh_localizer_backend.hpp"
 #include "composite_sensing/micp_l_backend.hpp"
+#include "composite_sensing/particle_filter_backend.hpp"
 
 namespace composite_sensing
 {
@@ -121,7 +122,9 @@ private:
   bool handing_off_{false};
   int handoff_scans_{0};
   int handoff_good_{0};
-  std::unique_ptr<ConstantTwistMeshPfBackend> pf_;
+  std::string pf_model_{"mesh"};
+  MushrPfParams mushr_{};
+  std::unique_ptr<ParticleFilterBackend> pf_;
   std::unique_ptr<MicpLBackend> micp_;
   MeshLocalizerBackend * active_{nullptr};
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;

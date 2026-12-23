@@ -21,6 +21,8 @@
 #include <tf2/exceptions.h>
 
 #include "composite_sensing/constant_twist_mesh_pf_backend.hpp"
+#include "composite_sensing/mushr_pf_general_backend.hpp"
+#include "composite_sensing/mushr_pf_params.hpp"
 #include "composite_sensing/lidar_device.hpp"
 #include "composite_sensing/micp_l_backend.hpp"
 
@@ -167,6 +169,8 @@ MeshLocalizerConfig MeshPfNode::fill_localizer_config() const
   mcfg.micp_sampling = micp_sampling_;
   mcfg.micp_pool = micp_pool_;
   mcfg.micp_stable_length_m = micp_stable_length_m_;
+  mcfg.pf_model = pf_model_;
+  mcfg.mushr = mushr_;
   return mcfg;
 }
 
@@ -175,7 +179,11 @@ void MeshPfNode::ensure_pf()
   if (pf_) {
     return;
   }
-  pf_ = std::make_unique<ConstantTwistMeshPfBackend>();
+  if (pf_model_ == "mushr") {
+    pf_ = std::make_unique<MushrPfGeneralBackend>();
+  } else {
+    pf_ = std::make_unique<ConstantTwistMeshPfBackend>();
+  }
   auto mcfg = fill_localizer_config();
   mcfg.global_init_on_start =
     global_init_on_start_ && !init_from_tf_ && !wait_for_aruco_hunt_;
@@ -440,6 +448,12 @@ void MeshPfNode::declare_params()
   }
   micp_pool_ = declare_parameter<int>("micp_pool", 4096);
   micp_stable_length_m_ = declare_parameter<double>("micp_stable_length_m", 0.0);
+  read_mushr_pf_params(
+    pf_model_, mushr_,
+    [this](const char * n, double v) { return declare_parameter<double>(n, v); },
+    [this](const char * n, int v) { return static_cast<int>(declare_parameter<int>(n, v)); },
+    [this](const char * n, const std::string & v) { return declare_parameter<std::string>(n, v); },
+    [this](const char * n, bool v) { return declare_parameter<bool>(n, v); });
   micp_pf_handoff_ = declare_parameter<bool>("micp_pf_handoff", false);
   handoff_seed_trans_std_m_ = declare_parameter<double>("handoff_seed_trans_std_m", 1.0);
   handoff_seed_rot_std_rad_ =
@@ -835,14 +849,14 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
       micp->raycast_backend_used().c_str(), micp_sampling_.c_str(), t.select_ms, t.n_pool,
       t.h_eig[0], t.h_eig[1], t.h_eig[5], t.lever_m);
   } else if (const auto * pf_backend =
-               dynamic_cast<ConstantTwistMeshPfBackend *>(active_))
+               dynamic_cast<ParticleFilterBackend *>(active_))
   {
     const auto t = pf_backend->last_timing();
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 2000,
-      "mesh_pf infer: mode=%s particles=%zu odom_tf=%d raycast=%.2fms "
+      "mesh_pf infer: mode=%s pf_model=%s particles=%zu odom_tf=%d raycast=%.2fms "
       "fill=%.2fms weight=%.2fms localize=%.2fms rays=%zu backend=%s",
-      pf_backend->tracking() ? "tracking" : "global",
+      pf_backend->tracking() ? "tracking" : "global", pf_backend->model_name(),
       pf_backend->particle_count(),
       odom.valid ? 1 : 0,
       t.raycast_ms, t.fill_ms, t.weight_ms, t.localize_ms, t.n_rays,

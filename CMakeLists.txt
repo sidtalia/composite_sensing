@@ -310,6 +310,7 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
     src/mesh_pf_main.cpp
     src/mesh_pf_node.cpp
     src/constant_twist_mesh_pf_backend.cpp
+    src/mushr_pf_general_backend.cpp
     src/micp_l_backend.cpp
     src/assimp_mesh_load.cpp
     src/embree_mesh_map.cpp
@@ -366,6 +367,7 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
     add_executable(mesh_pf_dora
       dora/mesh_pf_dora_node.cpp
       src/constant_twist_mesh_pf_backend.cpp
+      src/mushr_pf_general_backend.cpp
       src/micp_l_backend.cpp
       src/assimp_mesh_load.cpp
       src/embree_mesh_map.cpp
