@@ -164,6 +164,9 @@ MeshLocalizerConfig MeshPfNode::fill_localizer_config() const
   mcfg.micp_samples = micp_samples_;
   mcfg.micp_max_dist_m = micp_max_dist_m_;
   mcfg.micp_adaptive_max_dist_min_m = micp_adaptive_max_dist_min_m_;
+  mcfg.micp_sampling = micp_sampling_;
+  mcfg.micp_pool = micp_pool_;
+  mcfg.micp_stable_length_m = micp_stable_length_m_;
   return mcfg;
 }
 
@@ -431,6 +434,12 @@ void MeshPfNode::declare_params()
   micp_max_dist_m_ = declare_parameter<double>("micp_max_dist_m", 0.5);
   micp_adaptive_max_dist_min_m_ =
     declare_parameter<double>("micp_adaptive_max_dist_min_m", 0.05);
+  micp_sampling_ = declare_parameter<std::string>("micp_sampling", "random");
+  if (micp_sampling_ != "random" && micp_sampling_ != "stable") {
+    micp_sampling_ = "random";
+  }
+  micp_pool_ = declare_parameter<int>("micp_pool", 4096);
+  micp_stable_length_m_ = declare_parameter<double>("micp_stable_length_m", 0.0);
   debug_odom_drift_ = declare_parameter<bool>("debug_odom_drift", false);
   debug_odom_drift_trans_std_m_ =
     declare_parameter<double>("debug_odom_drift_trans_std_m", 0.005);
@@ -774,11 +783,13 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 2000,
       "mesh_pf infer: mode=micp odom_tf=%d inliers=%zu/%zu iter=%d "
-      "raycast=%.2fms fill=%.2fms solve=%.2fms localize=%.2fms backend=%s",
+      "raycast=%.2fms fill=%.2fms solve=%.2fms localize=%.2fms backend=%s sampling=%s select=%.2fms "
+      "pool=%zu h_eig=[%.3g %.3g .. %.3g] L=%.1fm",
       odom.valid ? 1 : 0, t.n_inliers,
       t.iterations > 0 ? t.n_rays / static_cast<size_t>(t.iterations) : t.n_rays,
       t.iterations, t.raycast_ms, t.fill_ms, t.solve_ms, t.localize_ms,
-      micp->raycast_backend_used().c_str());
+      micp->raycast_backend_used().c_str(), micp_sampling_.c_str(), t.select_ms, t.n_pool,
+      t.h_eig[0], t.h_eig[1], t.h_eig[5], t.lever_m);
   } else if (const auto * pf_backend =
                dynamic_cast<ConstantTwistMeshPfBackend *>(active_))
   {

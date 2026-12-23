@@ -2,6 +2,7 @@
 # ROS mesh_pf_node vs dora mesh_pf on the fake sensor, bitwise. Run inside the container (ROS sourced by this script).
 #   run_compare.sh INPUTS.npz MAP.obj OUT_DIR [SCENARIOS="tf pose"] [RUNS="ros_a dora ros_b"]
 # Each run writes OUT_DIR/<scenario>/<run>.npz (+ .log); compare.py then checks ros_a vs dora and ros_a vs ros_b.
+# pf scenarios: RUNS="ros_1 .. ros_N dora_1 .. dora_N"; pf_compare.py compares the two ensembles.
 # Env: INSTALL (colcon install dir with mesh_pf_node + mesh_pf_dora), PYTHONPATH_DORA_IO (perception_models checkout).
 set -euo pipefail
 INPUTS=$(realpath "${1:?inputs}"); MAP=${2:?map}; OUT=${3:?out}; SCENARIOS=${SCENARIOS:-tf pose}; RUNS=${RUNS:-ros_a dora ros_b}
@@ -28,6 +29,10 @@ inp = dict(np.load('$INPUTS')); yaml.safe_dump(tl.params(inp, '$sc', '$MAP'), op
     fi
     tail -1 "$D/$run.log"
   done
-  echo "=== $sc: ros_a vs dora"; python3 "$S/compare.py" "$D/ros_a.npz" "$D/dora.npz" || true
-  echo "=== $sc: ros_a vs ros_b"; python3 "$S/compare.py" "$D/ros_a.npz" "$D/ros_b.npz" || true
+  if [[ $sc == pf* ]]; then
+    echo "=== $sc: ROS runs vs dora runs (statistical)"; python3 "$S/pf_compare.py" "$D"/ros*.npz -- "$D"/dora*.npz || true
+  else
+    echo "=== $sc: ros_a vs dora"; python3 "$S/compare.py" "$D/ros_a.npz" "$D/dora.npz" || true
+    echo "=== $sc: ros_a vs ros_b"; python3 "$S/compare.py" "$D/ros_a.npz" "$D/ros_b.npz" || true
+  fi
 done

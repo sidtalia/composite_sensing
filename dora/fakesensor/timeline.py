@@ -12,14 +12,37 @@ Odom samples with stamp <= cloud stamp + ODOM_LEAD_NS go before the cloud, so th
 an interpolation between two samples on both sides. "now" (ROS /clock, dora: newest stamp seen) = newest stamp sent.
 
 Scenarios:
+  (seeds: inp["seed_pose7"] if present, else identity; "seed_perturbed" = seed * (0.3, -0.2, 0, yaw 4 deg))
   tf    init_from_tf from a static aruco_map<-odom TF; trigger at scan 60, hunt 62..65 -> re-seed from the TF
   pose  wait_for_aruco_hunt: hunt + map_odom pose at scans 2..4; trigger + hunt + a perturbed pose at 70..74 (the node
         then finds its own map<-odom on /tf_static first, as the ROS node does)
+  tf_stable  tf with micp_sampling stable (256 of 1024 points)
+  track seed TF from the inputs (seed_pose7), nothing else: a real run over a long input set
+  pf    tf with tracking_backend pf: statistical comparison (pf_compare.py), not bitwise
 """
 import numpy as np
 
 ODOM_LEAD_NS = 15_000_000
 IDENTITY = np.array([0, 0, 0, 1, 0, 0, 0], np.float64)          # x y z qw qx qy qz
+
+
+def compose(a, b):
+    """pose7 a * b (x y z qw qx qy qz)."""
+    qa, qb = a[3:], b[3:]
+    w1, x1, y1, z1 = qa
+    w2, x2, y2, z2 = qb
+    q = np.array([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                  w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2])
+    v = np.r_[0.0, b[:3]]
+    qc = qa * np.array([1, -1, -1, -1])
+
+    def mul(p, r):
+        return np.array([p[0] * r[0] - p[1] * r[1] - p[2] * r[2] - p[3] * r[3],
+                         p[0] * r[1] + p[1] * r[0] + p[2] * r[3] - p[3] * r[2],
+                         p[0] * r[2] - p[1] * r[3] + p[2] * r[0] + p[3] * r[1],
+                         p[0] * r[3] + p[1] * r[2] - p[2] * r[1] + p[3] * r[0]])
+    t = mul(mul(qa, v), qc)[1:] + a[:3]
+    return np.r_[t, q]
 
 
 def yaw_pose(x, y, z, yaw):
@@ -28,27 +51,45 @@ def yaw_pose(x, y, z, yaw):
 
 SCENARIOS = {
     "tf": {"params": {"init_from_tf": True, "wait_for_aruco_hunt": False, "init_tf_parent": "aruco_map"},
-           "start": [("seed_tf", IDENTITY)],
+           "start": [("seed_tf", "seed")],
            "before_cloud": {60: [("trigger", None)], 62: [("hunting", True)], 65: [("hunting", False)]}},
     "pose": {"params": {"init_from_tf": False, "wait_for_aruco_hunt": True, "init_tf_parent": "map"},
              "start": [],
-             "before_cloud": {2: [("hunting", True), ("map_odom", IDENTITY)], 4: [("hunting", False)],
+             "before_cloud": {2: [("hunting", True), ("map_odom", "seed")], 4: [("hunting", False)],
                               70: [("trigger", None), ("hunting", True)],
-                              72: [("map_odom", yaw_pose(0.3, -0.2, 0.0, np.deg2rad(4.0)))],
+                              72: [("map_odom", "seed_perturbed")],
                               74: [("hunting", False)]}},
 }
+# Real run on a full bag: seed <init_tf_parent> <- odom from the inputs (inp["seed_pose7"], e.g. prior <- odom), no
+# trigger / hunt; tracking from there.
+SCENARIOS["track"] = {"params": {"init_from_tf": True, "wait_for_aruco_hunt": False, "init_tf_parent": "aruco_map",
+                                 "micp_samples": 1024},
+                      "start": [("seed_tf", "seed")], "before_cloud": {}}
+SCENARIOS["track_stable"] = {**SCENARIOS["track"], "params": {**SCENARIOS["track"]["params"],
+                                                              "micp_sampling": "stable", "micp_pool": 4096}}
+# MICP with geometrically stable sampling: 256 of the 1024 points (pool = the whole cloud, so deterministic).
+SCENARIOS["tf_stable"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["params"], "micp_sampling": "stable",
+                                                        "micp_samples": 256, "micp_pool": 1024}}
+# Particle filter (random_device seeded, so not bitwise): the tf timeline with tracking_backend pf. pf_compare.py.
+SCENARIOS["pf"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["params"], "tracking_backend": "pf"}}
 
 
 def steps(inp, scenario):
     sc = SCENARIOS[scenario]
-    out = list(sc["start"])
+    seed = np.asarray(inp["seed_pose7"], np.float64) if "seed_pose7" in inp else IDENTITY
+    pert = yaw_pose(0.3, -0.2, 0.0, np.deg2rad(4.0))
+    token = {"seed": seed, "seed_perturbed": compose(seed, pert)}
+
+    def sub(v):
+        return token[v] if isinstance(v, str) else v
+    out = [(k, sub(v)) for k, v in sc["start"]]
     os_, cs = inp["odom_stamp_ns"], inp["cloud_stamp_ns"]
     i = 0
     for j, c in enumerate(cs):
         while i < len(os_) and os_[i] <= c + ODOM_LEAD_NS:
             out.append(("odom", i))
             i += 1
-        out += sc["before_cloud"].get(j, [])
+        out += [(k, sub(v)) for k, v in sc["before_cloud"].get(j, [])]
         out.append(("cloud", j))
     return out
 

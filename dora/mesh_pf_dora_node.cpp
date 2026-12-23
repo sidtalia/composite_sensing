@@ -20,6 +20,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -455,7 +456,11 @@ private:
           {"published", dm::arr_bool(st_.published)},
           {"mode", dm::arr_str(st_.mode)},
           {"inliers", dm::arr_i64(static_cast<int64_t>(st_.inliers))},
-          {"localize_ms", dm::arr_f64(st_.localize_ms)}}));
+          {"localize_ms", dm::arr_f64(st_.localize_ms)},
+          {"h_eig", dm::arr_nd(st_.h_eig.data(), sizeof(st_.h_eig), {6}, "<f8")},
+          {"h_weak", dm::arr_nd(st_.h_weak.data(), sizeof(st_.h_weak), {6}, "<f8")},
+          {"lever_m", dm::arr_f64(st_.lever_m)},
+          {"select_ms", dm::arr_f64(st_.select_ms)}}));
   }
 
   // ---------------------------------------------------------------------------------------------- MeshPfNode logic
@@ -495,6 +500,9 @@ private:
     mcfg.micp_samples = micp_samples_;
     mcfg.micp_max_dist_m = micp_max_dist_m_;
     mcfg.micp_adaptive_max_dist_min_m = micp_adaptive_max_dist_min_m_;
+    mcfg.micp_sampling = micp_sampling_;
+    mcfg.micp_pool = micp_pool_;
+    mcfg.micp_stable_length_m = micp_stable_length_m_;
     return mcfg;
   }
 
@@ -616,6 +624,12 @@ private:
     micp_samples_ = P_.i("micp_samples", 1024);
     micp_max_dist_m_ = P_.d("micp_max_dist_m", 0.5);
     micp_adaptive_max_dist_min_m_ = P_.d("micp_adaptive_max_dist_min_m", 0.05);
+    micp_sampling_ = P_.s("micp_sampling", "random");
+    if (micp_sampling_ != "random" && micp_sampling_ != "stable") {
+      micp_sampling_ = "random";
+    }
+    micp_pool_ = P_.i("micp_pool", 4096);
+    micp_stable_length_m_ = P_.d("micp_stable_length_m", 0.0);
     debug_odom_drift_ = P_.b("debug_odom_drift", false);
     debug_odom_drift_trans_std_m_ = P_.d("debug_odom_drift_trans_std_m", 0.005);
     debug_odom_drift_z_std_m_ = P_.d("debug_odom_drift_z_std_m", 0.001);
@@ -911,19 +925,23 @@ private:
     std::string mode = "?";
     size_t inliers = 0;
     double localize_ms = 0.0;
+    MicpLBackend::Timing mt{};
     if (const auto * micp = dynamic_cast<MicpLBackend *>(active_)) {
       const auto t = micp->last_timing();
+      mt = t;
       mode = "micp";
       inliers = t.n_inliers;
       localize_ms = t.localize_ms;
       if (thr_infer_.ok(2000)) {
         LOG_INFO(
           "mesh_pf infer: mode=micp odom_tf=%d inliers=%zu/%zu iter=%d "
-          "raycast=%.2fms fill=%.2fms solve=%.2fms localize=%.2fms backend=%s",
+          "raycast=%.2fms fill=%.2fms solve=%.2fms localize=%.2fms backend=%s sampling=%s select=%.2fms "
+          "pool=%zu h_eig=[%.3g %.3g .. %.3g] L=%.1fm",
           odom.valid ? 1 : 0, t.n_inliers,
           t.iterations > 0 ? t.n_rays / static_cast<size_t>(t.iterations) : t.n_rays,
           t.iterations, t.raycast_ms, t.fill_ms, t.solve_ms, t.localize_ms,
-          micp->raycast_backend_used().c_str());
+          micp->raycast_backend_used().c_str(), micp_sampling_.c_str(), t.select_ms, t.n_pool,
+          t.h_eig[0], t.h_eig[1], t.h_eig[5], t.lever_m);
       }
     } else if (const auto * pf_backend = dynamic_cast<ConstantTwistMeshPfBackend *>(active_)) {
       const auto t = pf_backend->last_timing();
@@ -940,7 +958,8 @@ private:
           pf_backend->raycast_backend_used().c_str());
       }
     }
-    st_ = Status{true, pose && pose->valid, mode, inliers, localize_ms};
+    st_ = Status{true, pose && pose->valid, mode, inliers, localize_ms, mt.h_eig, mt.h_weak, mt.lever_m,
+                 mt.select_ms};
     if (pose && pose->valid) {
       const int64_t stamp_out = stamp;
       publish_pose(*pose, stamp_out);
@@ -1058,6 +1077,9 @@ private:
   int micp_samples_{1024};
   double micp_max_dist_m_{0.5};
   double micp_adaptive_max_dist_min_m_{0.05};
+  std::string micp_sampling_{"random"};
+  int micp_pool_{4096};
+  double micp_stable_length_m_{0.0};
   std::unique_ptr<ConstantTwistMeshPfBackend> pf_;
   std::unique_ptr<MicpLBackend> micp_;
   MeshLocalizerBackend * active_{nullptr};
@@ -1093,6 +1115,10 @@ private:
     std::string mode{""};
     size_t inliers{0};
     double localize_ms{0.0};
+    std::array<double, 6> h_eig{};    // MICP: Hessian eigenvalues (ascending, rotation scaled by lever_m)
+    std::array<double, 6> h_weak{};   // eigenvector of the smallest
+    double lever_m{0.0};
+    double select_ms{0.0};
   };
   Status st_{};
   int64_t now_ns_{0};

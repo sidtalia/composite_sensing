@@ -107,6 +107,9 @@ private:
   int micp_samples_{1024};
   double micp_max_dist_m_{0.5};
   double micp_adaptive_max_dist_min_m_{0.05};
+  std::string micp_sampling_{"random"};
+  int micp_pool_{4096};
+  double micp_stable_length_m_{0.0};
   std::unique_ptr<ConstantTwistMeshPfBackend> pf_;
   std::unique_ptr<MicpLBackend> micp_;
   MeshLocalizerBackend * active_{nullptr};

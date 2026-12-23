@@ -47,12 +47,22 @@ public:
     size_t n_rays{0};
     size_t n_inliers{0};
     int iterations{0};
+    /** Eigenvalues (ascending) of the last solve's 6x6 Hessian [t; theta * L], unit weights per inlier, and the
+     * eigenvector of the smallest one: how well each direction is constrained. L = lever_m. */
+    std::array<double, 6> h_eig{};
+    std::array<double, 6> h_weak{};
+    double lever_m{0};
+    double select_ms{0};
+    size_t n_pool{0};          // stable sampling: pool rays that hit within micp_max_dist_m
   };
   Timing last_timing() const { return last_timing_; }
 
 private:
   PoseMap pose_from_T() const;
   void apply_odom(const OdomDelta & odom);
+  /** Geometrically stable sampling (Gelfand 2003) of n_samp cloud indices into idx_; returns false (caller falls
+   * back to random) when the pool has too few valid hits. */
+  bool select_stable(const LidarFrame & cloud, size_t n_samp, const Eigen::Isometry3d & T_base_lidar);
 
   MeshLocalizerConfig cfg_{};
   std::unique_ptr<EmbreeMeshMap> map_;
@@ -65,6 +75,9 @@ private:
   std::vector<Ray> rays_;
   std::vector<HitPlane> hits_;
   std::vector<size_t> idx_;
+  std::vector<Ray> pool_rays_;          // stable sampling
+  std::vector<HitPlane> pool_hits_;
+  std::vector<size_t> pool_idx_;
   mutable std::mutex mu_;
   std::mt19937 rng_{std::random_device{}()};
   Timing last_timing_{};

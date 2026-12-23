@@ -127,6 +127,154 @@ PoseMap MicpLBackend::pose_from_T() const
   return out;
 }
 
+bool MicpLBackend::select_stable(
+  const LidarFrame & cloud, const size_t n_samp, const Eigen::Isometry3d & T_base_lidar)
+{
+  // Geometrically stable sampling (Gelfand, Ikemoto, Rusinkiewicz, Levoy, 3DIM 2003) on ray-cast correspondences:
+  // 1. pool: every point if the cloud has <= micp_pool, else micp_pool uniform draws;
+  // 2. one ray cast of the pool at the predicted pose; candidates = hits within micp_max_dist_m of the measured range;
+  // 3. per candidate the point-to-plane row J = [n, ((p - o) x n) / L] (o = sensor, L = rotation scale);
+  // 4. eigenvectors v_k of C = sum J J^T; greedily take, for the eigen-direction with the least accumulated
+  //    sum (J . v_k)^2 so far, its best unused candidate, until n_samp are chosen. Short pools are topped up with
+  //    the remaining pool points (they may become inliers once the pose moves).
+  const size_t n_cloud = cloud.points.size();
+  const size_t n_pool = std::min(n_cloud, static_cast<size_t>(std::max<int>(cfg_.micp_pool, 16)));
+  if (n_pool <= n_samp) {
+    return false;
+  }
+  pool_idx_.resize(n_pool);
+  if (n_pool == n_cloud) {
+    for (size_t i = 0; i < n_pool; ++i) {
+      pool_idx_[i] = i;
+    }
+  } else {
+    std::uniform_int_distribution<size_t> pick(0, n_cloud - 1);
+    for (size_t i = 0; i < n_pool; ++i) {
+      pool_idx_[i] = pick(rng_);
+    }
+  }
+  const Eigen::Isometry3d T_map_lidar = T_map_base_ * T_base_lidar;
+  const Eigen::Vector3d o = T_map_lidar.translation();
+  const Eigen::Matrix3d R = T_map_lidar.linear();
+  pool_rays_.resize(n_pool);
+  pool_hits_.resize(n_pool);
+  for (size_t s = 0; s < n_pool; ++s) {
+    const auto & pt = cloud.points[pool_idx_[s]];
+    Eigen::Vector3d d(pt.x, pt.y, pt.z);
+    const double r = d.norm();
+    d = r >= 1e-3 ? Eigen::Vector3d(d / r) : Eigen::Vector3d(1.0, 0.0, 0.0);
+    const Eigen::Vector3d dm = R * d;
+    Ray & ray = pool_rays_[s];
+    ray.ox = static_cast<float>(o.x());
+    ray.oy = static_cast<float>(o.y());
+    ray.oz = static_cast<float>(o.z());
+    ray.tmin = 0.05f;
+    ray.dx = static_cast<float>(dm.x());
+    ray.dy = static_cast<float>(dm.y());
+    ray.dz = static_cast<float>(dm.z());
+    ray.tmax = static_cast<float>(cfg_.max_ray_range_m);
+  }
+  map_->batchIntersectPlane(pool_rays_.data(), pool_hits_.data(), n_pool);
+
+  std::vector<size_t> cand;
+  std::vector<Eigen::Matrix<double, 6, 1>> J;
+  cand.reserve(n_pool);
+  J.reserve(n_pool);
+  double lever = 0.0;
+  for (size_t s = 0; s < n_pool; ++s) {
+    if (!pool_hits_[s].hit) {
+      continue;
+    }
+    const auto & pt = cloud.points[pool_idx_[s]];
+    const Eigen::Vector3d p_l(pt.x, pt.y, pt.z);
+    const double range = p_l.norm();
+    if (!(range > 0.2) || range > cfg_.max_ray_range_m ||
+      std::abs(static_cast<double>(pool_hits_[s].t) - range) > cfg_.micp_max_dist_m)
+    {
+      continue;
+    }
+    const Eigen::Vector3d p_m = T_map_lidar * p_l;
+    const Eigen::Vector3d n(pool_hits_[s].nx, pool_hits_[s].ny, pool_hits_[s].nz);
+    Eigen::Matrix<double, 6, 1> j;
+    j.head<3>() = n;
+    j.tail<3>() = (p_m - o).cross(n);
+    lever += (p_m - o).norm();
+    cand.push_back(s);
+    J.push_back(j);
+  }
+  last_timing_.n_pool = cand.size();
+  if (cand.size() < 12) {
+    return false;
+  }
+  const double L = cfg_.micp_stable_length_m > 0.0 ? cfg_.micp_stable_length_m :
+    std::max(0.1, lever / static_cast<double>(cand.size()));
+  Eigen::Matrix<double, 6, 6> C = Eigen::Matrix<double, 6, 6>::Zero();
+  for (auto & j : J) {
+    j.tail<3>() /= L;
+    C.noalias() += j * j.transpose();
+  }
+  const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(C);
+  const Eigen::Matrix<double, 6, 6> V = es.eigenvectors();
+  const size_t m = cand.size();
+  std::vector<std::array<double, 6>> proj(m);
+  std::array<std::vector<uint32_t>, 6> order;
+  for (size_t i = 0; i < m; ++i) {
+    const Eigen::Matrix<double, 1, 6> p = J[i].transpose() * V;
+    for (int k = 0; k < 6; ++k) {
+      proj[i][static_cast<size_t>(k)] = p(k) * p(k);
+    }
+  }
+  for (int k = 0; k < 6; ++k) {
+    auto & ord = order[static_cast<size_t>(k)];
+    ord.resize(m);
+    for (size_t i = 0; i < m; ++i) {
+      ord[i] = static_cast<uint32_t>(i);
+    }
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+      const double pa = proj[a][static_cast<size_t>(k)];
+      const double pb = proj[b][static_cast<size_t>(k)];
+      return pa > pb || (pa == pb && a < b);
+    });
+  }
+  std::vector<char> used(m, 0);
+  std::array<size_t, 6> head{};
+  std::array<double, 6> acc{};
+  idx_.clear();
+  idx_.reserve(n_samp);
+  const size_t want = std::min(n_samp, m);
+  while (idx_.size() < want) {
+    int kbest = -1;
+    for (int k = 0; k < 6; ++k) {
+      const size_t ku = static_cast<size_t>(k);
+      while (head[ku] < m && used[order[ku][head[ku]]]) {
+        ++head[ku];
+      }
+      if (head[ku] < m && (kbest < 0 || acc[ku] < acc[static_cast<size_t>(kbest)])) {
+        kbest = k;
+      }
+    }
+    if (kbest < 0) {
+      break;
+    }
+    const uint32_t i = order[static_cast<size_t>(kbest)][head[static_cast<size_t>(kbest)]];
+    used[i] = 1;
+    for (size_t k = 0; k < 6; ++k) {
+      acc[k] += proj[i][k];
+    }
+    idx_.push_back(pool_idx_[cand[i]]);
+  }
+  std::vector<char> in_cand(n_pool, 0);
+  for (const size_t s : cand) {
+    in_cand[s] = 1;
+  }
+  for (size_t s = 0; s < n_pool && idx_.size() < n_samp; ++s) {
+    if (!in_cand[s]) {
+      idx_.push_back(pool_idx_[s]);
+    }
+  }
+  return idx_.size() == n_samp;
+}
+
 std::optional<PoseMap> MicpLBackend::localize(
   const LidarFrame & cloud, const OdomDelta & odom)
 {
@@ -146,20 +294,28 @@ std::optional<PoseMap> MicpLBackend::localize(
   const size_t n_cloud = cloud.points.size();
   const size_t n_samp = std::min(
     n_cloud, static_cast<size_t>(std::max(16, cfg_.micp_samples)));
-  idx_.resize(n_samp);
-  if (n_samp == n_cloud) {
-    for (size_t i = 0; i < n_samp; ++i) {
-      idx_[i] = i;
-    }
-  } else {
-    std::uniform_int_distribution<size_t> pick(0, n_cloud - 1);
-    for (size_t i = 0; i < n_samp; ++i) {
-      idx_[i] = pick(rng_);
-    }
-  }
-
   const Eigen::Isometry3d T_base_lidar = T_from_xyzw(
     cfg_.t_base_lidar, cfg_.q_base_lidar);
+  last_timing_.select_ms = 0.0;
+  last_timing_.n_pool = 0;
+  const auto t_sel0 = Clock::now();
+  const bool stable = cfg_.micp_sampling == "stable" && select_stable(cloud, n_samp, T_base_lidar);
+  if (cfg_.micp_sampling == "stable") {
+    last_timing_.select_ms = ms(t_sel0, Clock::now());
+  }
+  if (!stable) {
+    idx_.resize(n_samp);
+    if (n_samp == n_cloud) {
+      for (size_t i = 0; i < n_samp; ++i) {
+        idx_[i] = i;
+      }
+    } else {
+      std::uniform_int_distribution<size_t> pick(0, n_cloud - 1);
+      for (size_t i = 0; i < n_samp; ++i) {
+        idx_[i] = pick(rng_);
+      }
+    }
+  }
   const float tmax = static_cast<float>(cfg_.max_ray_range_m);
   const int n_iter = std::max(1, cfg_.micp_iterations);
   const double sig2 = std::max(1e-6, cfg_.dist_sigma_m * cfg_.dist_sigma_m);
@@ -175,6 +331,8 @@ std::optional<PoseMap> MicpLBackend::localize(
   double solve_ms = 0.0;
   size_t last_inliers = 0;
 
+  Eigen::Matrix<double, 6, 6> Hu;     // last iteration, unit weights: constraint report
+  double lever_sum = 0.0;
   for (int it = 0; it < n_iter; ++it) {
     const double progress =
       n_iter > 1 ? static_cast<double>(it) / static_cast<double>(n_iter - 1) : 1.0;
@@ -214,8 +372,12 @@ std::optional<PoseMap> MicpLBackend::localize(
     fill_ms += ms(t_fill0, t_cast0);
     raycast_ms += ms(t_cast0, t_cast1);
 
+    // Rotation is linearised about the sensor origin o (not the map origin): with the map origin far from the robot,
+    // a small rotation implies a large translation and the separate step clamps below would decouple them.
     Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
     Eigen::Matrix<double, 6, 1> b = Eigen::Matrix<double, 6, 1>::Zero();
+    Hu.setZero();
+    lever_sum = 0.0;
     size_t n_in = 0;
     for (size_t s = 0; s < n_samp; ++s) {
       if (!hits_[s].hit) {
@@ -243,9 +405,11 @@ std::optional<PoseMap> MicpLBackend::localize(
       const double w = ar <= huber_k ? 1.0 : (huber_k / ar);
       Eigen::Matrix<double, 6, 1> J;
       J.head<3>() = n;
-      J.tail<3>() = p_m.cross(n);
+      J.tail<3>() = (p_m - o).cross(n);
       H.noalias() += w * (J * J.transpose());
       b.noalias() += w * J * (-r);
+      Hu.noalias() += J * J.transpose();
+      lever_sum += (p_m - o).norm();
       ++n_in;
     }
     last_inliers = n_in;
@@ -262,7 +426,9 @@ std::optional<PoseMap> MicpLBackend::localize(
         if (dr > 0.35) {
           xi.tail<3>() *= 0.35 / dr;
         }
-        T_map_base_ = exp_se3(xi) * T_map_base_;
+        Eigen::Isometry3d Tc = Eigen::Isometry3d::Identity();
+        Tc.translation() = o;
+        T_map_base_ = Tc * exp_se3(xi) * Tc.inverse() * T_map_base_;
         const Eigen::Matrix<double, 6, 6> Hinv = ldlt.solve(
           Eigen::Matrix<double, 6, 6>::Identity());
         cov_ = Hinv * sig2;
@@ -277,6 +443,20 @@ std::optional<PoseMap> MicpLBackend::localize(
   cov_(3, 3) = std::max(cov_(3, 3), kMinRotVar);
   cov_(4, 4) = std::max(cov_(4, 4), kMinRotVar);
   cov_(5, 5) = std::max(cov_(5, 5), kMinRotVar);
+
+  {
+    const double L = cfg_.micp_stable_length_m > 0.0 ? cfg_.micp_stable_length_m :
+      (last_inliers > 0 ? std::max(0.1, lever_sum / static_cast<double>(last_inliers)) : 1.0);
+    Eigen::Matrix<double, 6, 1> s;
+    s << 1.0, 1.0, 1.0, 1.0 / L, 1.0 / L, 1.0 / L;
+    const Eigen::Matrix<double, 6, 6> Hs = s.asDiagonal() * Hu * s.asDiagonal();
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(Hs);
+    for (int i = 0; i < 6; ++i) {
+      last_timing_.h_eig[static_cast<size_t>(i)] = es.eigenvalues()(i);
+      last_timing_.h_weak[static_cast<size_t>(i)] = es.eigenvectors()(i, 0);
+    }
+    last_timing_.lever_m = L;
+  }
 
   last_stamp_ns_ = cloud.timestamp_ns;
   last_timing_.fill_ms = fill_ms;

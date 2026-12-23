@@ -80,6 +80,15 @@ struct MeshLocalizerConfig
   int micp_samples{1024};
   double micp_max_dist_m{0.5};
   double micp_adaptive_max_dist_min_m{0.05};
+  /**
+   * Which micp_samples points the GN uses: "random" (uniform from the cloud) or "stable" (geometrically stable
+   * sampling, Gelfand et al. 3DIM 2003: ray-cast a pool of micp_pool points once at the predicted pose, then pick
+   * greedily so every eigen-direction of the 6x6 point-to-plane covariance gets constrained: walls vs ground balanced).
+   */
+  std::string micp_sampling{"random"};
+  int micp_pool{4096};
+  /** Rotation scale (m) for stable sampling and the Hessian report; <= 0: mean lever arm of the pool / inliers. */
+  double micp_stable_length_m{0.0};
 };
 
 /**
