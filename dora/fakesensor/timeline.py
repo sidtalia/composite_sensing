@@ -67,6 +67,8 @@ SCENARIOS["track"] = {"params": {"init_from_tf": True, "wait_for_aruco_hunt": Fa
                       "start": [("seed_tf", "seed")], "before_cloud": {}}
 SCENARIOS["track_stable"] = {**SCENARIOS["track"], "params": {**SCENARIOS["track"]["params"],
                                                               "micp_sampling": "stable", "micp_pool": 4096}}
+# PF -> MICP-L handoff (the recommended use of the framework): seed with σ 1 m / 5 deg, the PF converges, then MICP.
+SCENARIOS["track_handoff"] = {**SCENARIOS["track"], "params": {**SCENARIOS["track"]["params"], "micp_pf_handoff": True}}
 # MICP with geometrically stable sampling: 256 of the 1024 points (pool = the whole cloud, so deterministic).
 SCENARIOS["tf_stable"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["params"], "micp_sampling": "stable",
                                                         "micp_samples": 256, "micp_pool": 1024}}

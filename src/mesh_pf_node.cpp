@@ -440,6 +440,14 @@ void MeshPfNode::declare_params()
   }
   micp_pool_ = declare_parameter<int>("micp_pool", 4096);
   micp_stable_length_m_ = declare_parameter<double>("micp_stable_length_m", 0.0);
+  micp_pf_handoff_ = declare_parameter<bool>("micp_pf_handoff", false);
+  handoff_seed_trans_std_m_ = declare_parameter<double>("handoff_seed_trans_std_m", 1.0);
+  handoff_seed_rot_std_rad_ =
+    declare_parameter<double>("handoff_seed_rot_std_deg", 5.0) * M_PI / 180.0;
+  handoff_std_m_ = declare_parameter<double>("handoff_std_m", 0.1);
+  handoff_yaw_std_rad_ = declare_parameter<double>("handoff_yaw_std_deg", 1.0) * M_PI / 180.0;
+  handoff_min_scans_ = declare_parameter<int>("handoff_min_scans", 10);
+  handoff_max_scans_ = declare_parameter<int>("handoff_max_scans", 150);
   debug_odom_drift_ = declare_parameter<bool>("debug_odom_drift", false);
   debug_odom_drift_trans_std_m_ =
     declare_parameter<double>("debug_odom_drift_trans_std_m", 0.005);
@@ -455,6 +463,7 @@ void MeshPfNode::declare_params()
 void MeshPfNode::reset_wait()
 {
   seeded_ = false;
+  handing_off_ = false;
   waiting_for_hunt_ = true;
   saw_hunt_ = false;
   ready_to_seed_ = false;
@@ -533,7 +542,9 @@ bool MeshPfNode::seed_from_map_odom(
   if (!tf_buffer_) {
     return false;
   }
-  if (tracking_backend_ == "micp") {
+  // micp_pf_handoff: a seed starts the particle filter (wide σ), which hands over to MICP-L once converged.
+  const bool handoff = tracking_backend_ == "micp" && micp_pf_handoff_;
+  if (tracking_backend_ == "micp" && !handoff) {
     ensure_micp();
     active_ = micp_.get();
   } else {
@@ -543,6 +554,11 @@ bool MeshPfNode::seed_from_map_odom(
   if (!active_) {
     return false;
   }
+  handing_off_ = handoff;
+  handoff_scans_ = 0;
+  handoff_good_ = 0;
+  const double seed_t = handoff ? handoff_seed_trans_std_m_ : init_tf_trans_std_m_;
+  const double seed_r = handoff ? handoff_seed_rot_std_rad_ : init_tf_rot_std_rad_;
   geometry_msgs::msg::TransformStamped odom_base;
   if (!lookup_odom_base(stamp, odom_base)) {
     RCLCPP_WARN_THROTTLE(
@@ -557,8 +573,8 @@ bool MeshPfNode::seed_from_map_odom(
   active_->seed_from_pose(
     {p.x(), p.y(), p.z()},
     {q.x(), q.y(), q.z(), q.w()},
-    init_tf_trans_std_m_,
-    init_tf_rot_std_rad_);
+    seed_t,
+    seed_r);
   seeded_ = true;
   waiting_for_hunt_ = false;
   ready_to_seed_ = false;
@@ -571,13 +587,41 @@ bool MeshPfNode::seed_from_map_odom(
     get_logger(),
     "mesh_pf: tracking seed (%s) from %s←%s ∘ %s←%s  base=(%.2f, %.2f, %.2f) "
     "σ_t=%.2fm σ_r=%.1fdeg",
-    tracking_backend_.c_str(),
+    handoff ? "pf -> micp" : tracking_backend_.c_str(),
     init_tf_parent_.c_str(), init_tf_child_.c_str(),
     odom_frame_.c_str(), base_frame_.c_str(),
     p.x(), p.y(), p.z(),
-    init_tf_trans_std_m_,
-    init_tf_rot_std_rad_ * 180.0 / M_PI);
+    seed_t,
+    seed_r * 180.0 / M_PI);
   return true;
+}
+
+void MeshPfNode::maybe_handoff(const PoseMap & pose)
+{
+  // PF -> MICP-L once the particle spread is below handoff_std_m / handoff_yaw_std_deg for handoff_min_scans scans in a
+  // row (or after handoff_max_scans regardless). MICP starts from the PF mean; odom deltas continue unchanged.
+  if (!handing_off_ || active_ != pf_.get()) {
+    return;
+  }
+  ++handoff_scans_;
+  const double yaw_std = std::sqrt(std::max(0.0, pose.covariance[35]));
+  const bool tight = pose.position_stddev_m <= handoff_std_m_ && yaw_std <= handoff_yaw_std_rad_;
+  handoff_good_ = tight ? handoff_good_ + 1 : 0;
+  const bool timeout = handoff_scans_ >= handoff_max_scans_;
+  if (handoff_good_ < handoff_min_scans_ && !timeout) {
+    return;
+  }
+  ensure_micp();
+  micp_->seed_from_pose(
+    pose.translation, pose.rotation, init_tf_trans_std_m_, init_tf_rot_std_rad_);
+  active_ = micp_.get();
+  handing_off_ = false;
+  RCLCPP_INFO(
+    get_logger(),
+    "mesh_pf: handoff pf -> micp after %d scans%s  base=(%.2f, %.2f, %.2f) σ_xy=%.3fm σ_yaw=%.2fdeg",
+    handoff_scans_, timeout && handoff_good_ < handoff_min_scans_ ? " (handoff_max_scans, not converged)" : "",
+    pose.translation[0], pose.translation[1], pose.translation[2], pose.position_stddev_m,
+    yaw_std * 180.0 / M_PI);
 }
 
 bool MeshPfNode::try_seed_from_tf(const rclcpp::Time & stamp)
@@ -808,6 +852,7 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
     const rclcpp::Time stamp(msg->header.stamp);
     publish_pose(*pose, stamp);
     publish_map_odom(*pose, stamp);
+    maybe_handoff(*pose);
   }
 }
 

@@ -53,6 +53,7 @@ private:
   void warn_debug_odom_drift() const;
   void publish_pose(const PoseMap & pose, const rclcpp::Time & stamp);
   void publish_map_odom(const PoseMap & pose, const rclcpp::Time & stamp);
+  void maybe_handoff(const PoseMap & pose);
 
   std::string cloud_topic_{"/livox/cloud"};
   std::string pose_topic_{"/localization/mesh_pose"};
@@ -110,6 +111,16 @@ private:
   std::string micp_sampling_{"random"};
   int micp_pool_{4096};
   double micp_stable_length_m_{0.0};
+  bool micp_pf_handoff_{false};
+  double handoff_seed_trans_std_m_{1.0};
+  double handoff_seed_rot_std_rad_{0.08726646259971647};
+  double handoff_std_m_{0.1};
+  double handoff_yaw_std_rad_{0.017453292519943295};
+  int handoff_min_scans_{10};
+  int handoff_max_scans_{150};
+  bool handing_off_{false};
+  int handoff_scans_{0};
+  int handoff_good_{0};
   std::unique_ptr<ConstantTwistMeshPfBackend> pf_;
   std::unique_ptr<MicpLBackend> micp_;
   MeshLocalizerBackend * active_{nullptr};
