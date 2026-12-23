@@ -1,6 +1,7 @@
 #include "composite_sensing/vulkan_mesh_raycaster.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -356,6 +357,26 @@ void VulkanMeshRaycaster::init(const TriangleMesh & mesh)
     throw std::runtime_error("Vulkan RT: empty mesh");
   }
   triangle_count_ = mesh.triangle_count();
+
+  // Host-side face normals for batchIntersectPlane (the GPU returns the primitive id).
+  face_normals_.assign(triangle_count_ * 3, 0.f);
+  for (size_t f = 0; f < triangle_count_; ++f) {
+    const float * a = &mesh.vertices[3 * static_cast<size_t>(mesh.indices[3 * f + 0])];
+    const float * b = &mesh.vertices[3 * static_cast<size_t>(mesh.indices[3 * f + 1])];
+    const float * c = &mesh.vertices[3 * static_cast<size_t>(mesh.indices[3 * f + 2])];
+    const double e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
+    const double e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+    const double nx = e1y * e2z - e1z * e2y;
+    const double ny = e1z * e2x - e1x * e2z;
+    const double nz = e1x * e2y - e1y * e2x;
+    const double n = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (n > 1e-12) {
+      face_normals_[3 * f + 0] = static_cast<float>(nx / n);
+      face_normals_[3 * f + 1] = static_cast<float>(ny / n);
+      face_normals_[3 * f + 2] = static_cast<float>(nz / n);
+    }
+  }
+
   impl_ = std::make_unique<Impl>();
   Impl & I = *impl_;
 
@@ -766,6 +787,43 @@ void VulkanMeshRaycaster::batchIntersect(const Ray * rays, Hit * hits, size_t n)
   check(vkWaitForFences(I.device, 1, &I.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
 
   std::memcpy(hits, I.hits.mapped, n * sizeof(Hit));
+}
+
+void VulkanMeshRaycaster::batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n)
+{
+  if (!impl_ || n == 0) {
+    return;
+  }
+  plane_scratch_.resize(n);
+  batchIntersect(rays, plane_scratch_.data(), n);
+  for (size_t i = 0; i < n; ++i) {
+    const Hit & g = plane_scratch_[i];
+    HitPlane & h = hits[i];
+    if (!g.hit || static_cast<size_t>(g.pad0) >= triangle_count_) {
+      h.t = -1.0f;
+      h.hit = 0;
+      h.nx = 0.f;
+      h.ny = 0.f;
+      h.nz = 1.f;
+      continue;
+    }
+    const float * fn = &face_normals_[3 * static_cast<size_t>(g.pad0)];
+    float nx = fn[0], ny = fn[1], nz = fn[2];
+    if (nx == 0.f && ny == 0.f && nz == 0.f) {
+      nz = 1.f;  // degenerate face: same fallback as the Embree path
+    }
+    const Ray & r = rays[i];
+    if (nx * r.dx + ny * r.dy + nz * r.dz > 0.f) {  // face the incoming ray
+      nx = -nx;
+      ny = -ny;
+      nz = -nz;
+    }
+    h.t = g.t;
+    h.hit = 1;
+    h.nx = nx;
+    h.ny = ny;
+    h.nz = nz;
+  }
 }
 
 }  // namespace composite_sensing

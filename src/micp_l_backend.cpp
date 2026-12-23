@@ -58,8 +58,7 @@ void MicpLBackend::configure(const MeshLocalizerConfig & config)
   if (cfg_.map_file.empty()) {
     throw std::runtime_error("MicpLBackend: map_file required");
   }
-  map_ = EmbreeMeshMap::load(cfg_.map_file);
-  raycast_backend_used_ = map_->backend_name();
+  map_ = create_mesh_raycaster(cfg_.map_file, cfg_.raycast_backend, &raycast_backend_used_);
   initialized_ = false;
   last_stamp_ns_ = 0;
 }

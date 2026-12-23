@@ -23,6 +23,16 @@ struct alignas(16) Hit
   uint32_t pad1{0};
 };
 
+/** Closest-hit plus geometric normal (unit, facing the incoming ray). */
+struct HitPlane
+{
+  float t{-1.f};
+  uint32_t hit{0};
+  float nx{0.f};
+  float ny{0.f};
+  float nz{1.f};
+};
+
 class MeshRaycaster
 {
 public:
@@ -33,6 +43,9 @@ public:
 
   /** Closest-hit intersect. hits[i].hit == 0 on miss (t undefined). */
   virtual void batchIntersect(const Ray * rays, Hit * hits, size_t n) = 0;
+
+  /** Closest-hit with face normal (for point-to-plane registration). */
+  virtual void batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n) = 0;
 };
 
 /**

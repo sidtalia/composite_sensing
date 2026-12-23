@@ -48,6 +48,8 @@ void main()
   if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
     hits[i].t = rayQueryGetIntersectionTEXT(rq, true);
     hits[i].hit = 1u;
+    // Primitive index (single geometry) so the host can look up the face normal.
+    hits[i].pad0 = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
   } else {
     hits[i].t = -1.0;
     hits[i].hit = 0u;

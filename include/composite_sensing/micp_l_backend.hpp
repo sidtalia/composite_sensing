@@ -65,7 +65,7 @@ private:
   bool select_stable(const LidarFrame & cloud, size_t n_samp, const Eigen::Isometry3d & T_base_lidar);
 
   MeshLocalizerConfig cfg_{};
-  std::unique_ptr<EmbreeMeshMap> map_;
+  std::unique_ptr<MeshRaycaster> map_;
   std::string raycast_backend_used_{"embree"};
   Eigen::Isometry3d T_map_base_{Eigen::Isometry3d::Identity()};
   Eigen::Matrix<double, 6, 6> cov_{Eigen::Matrix<double, 6, 6>::Identity()};
