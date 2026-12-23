@@ -1,0 +1,20 @@
+# Fake sensor <-> dora mesh_pf (lockstep). Placeholders: __FAKE__ __NODE__ (sed in run_compare.sh)
+nodes:
+  - id: fake
+    path: __FAKE__
+    inputs:
+      status: mesh_pf/status
+      mesh_pose: mesh_pf/mesh_pose
+      map_odom: mesh_pf/map_odom
+    outputs: [odom, lidar, map_odom_tf, hunting, map_odom_pose, trigger]
+  - id: mesh_pf
+    path: __NODE__
+    inputs:
+      odom: fake/odom
+      lidar: fake/lidar
+      map_odom_tf: fake/map_odom_tf
+      hunting: fake/hunting
+      map_odom: fake/map_odom_pose
+      trigger: fake/trigger
+      tick: dora/timer/millis/10
+    outputs: [mesh_pose, map_odom, status]

@@ -351,6 +351,61 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
     add_custom_target(mesh_pf_rayquery_spv DEPENDS "${MESH_PF_SPV_HEADER}")
     add_dependencies(mesh_pf_node mesh_pf_rayquery_spv)
   endif()
+
+  # mesh_pf as a dora node (dora/mesh_pf_dora_node.cpp): same backends, ROS replaced at the edges.
+  #   colcon build --packages-select composite_sensing --cmake-args -DMESH_PF_DORA_ROOT=<dora v0.5.0 checkout with
+  #     cargo build -p dora-node-api-cxx --release done> -DMESH_PF_ARROW_DIR=<dir with include/ and libarrow.so.*>
+  if(MESH_PF_DORA_ROOT)
+    find_package(yaml-cpp REQUIRED)
+    set(MESH_PF_DORA_BRIDGE ${MESH_PF_DORA_ROOT}/target/cxxbridge/dora-node-api-cxx/install)
+    file(GLOB MESH_PF_ARROW_LIB ${MESH_PF_ARROW_DIR}/libarrow.so.[0-9]*)
+    if(NOT MESH_PF_ARROW_LIB)
+      message(FATAL_ERROR "MESH_PF_ARROW_DIR: no libarrow.so.* in '${MESH_PF_ARROW_DIR}'")
+    endif()
+    list(GET MESH_PF_ARROW_LIB 0 MESH_PF_ARROW_LIB)
+    add_executable(mesh_pf_dora
+      dora/mesh_pf_dora_node.cpp
+      src/constant_twist_mesh_pf_backend.cpp
+      src/micp_l_backend.cpp
+      src/assimp_mesh_load.cpp
+      src/embree_mesh_map.cpp
+      src/mesh_raycaster.cpp
+      ${MESH_PF_VULKAN_SRCS}
+      ${MESH_PF_DORA_BRIDGE}/dora-node-api.cc
+    )
+    target_include_directories(mesh_pf_dora PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/dora
+      ${CMAKE_CURRENT_BINARY_DIR}
+      ${EMBREE_INCLUDE_DIR}
+      ${MESH_PF_DORA_BRIDGE}
+      ${MESH_PF_ARROW_DIR}/include
+    )
+    # tf2 (BufferCore + LinearMath) and the geometry_msgs structs only: no rclcpp, no DDS.
+    ament_target_dependencies(mesh_pf_dora tf2 geometry_msgs)
+    target_link_libraries(mesh_pf_dora
+      ${EMBREE_LIB}
+      assimp::assimp
+      Eigen3::Eigen
+      yaml-cpp
+      ${MESH_PF_DORA_ROOT}/target/release/libdora_node_api_cxx.a
+      ${MESH_PF_ARROW_LIB}
+      pthread dl z
+    )
+    if(HAVE_VULKAN_RT)
+      target_compile_definitions(mesh_pf_dora PRIVATE HOUND_HAVE_VULKAN_RT=1)
+      if(TARGET Vulkan::Vulkan)
+        target_link_libraries(mesh_pf_dora Vulkan::Vulkan)
+      else()
+        target_include_directories(mesh_pf_dora PRIVATE ${Vulkan_INCLUDE_DIRS})
+        target_link_libraries(mesh_pf_dora ${Vulkan_LIBRARIES})
+      endif()
+      add_dependencies(mesh_pf_dora mesh_pf_rayquery_spv)
+    endif()
+    target_compile_features(mesh_pf_dora PUBLIC cxx_std_17)
+    set_target_properties(mesh_pf_dora PROPERTIES BUILD_RPATH ${MESH_PF_ARROW_DIR} INSTALL_RPATH ${MESH_PF_ARROW_DIR})
+    install(TARGETS mesh_pf_dora DESTINATION lib/${PROJECT_NAME})
+  endif()
 else()
   message(WARNING
     "mesh_pf DISABLED (need libembree-dev). "
