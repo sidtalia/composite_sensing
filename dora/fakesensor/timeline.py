@@ -283,3 +283,7 @@ for _tau in (0.5, 1, 2):
 for _sh in (1, 2, 4, 16):
     for _b, _d in (("odom_pf", "def_pf"), ("odom_gps", "def_gps")):
         SCENARIOS[f"{_b}__sh{_sh}"] = {**SCENARIOS[_d], "params": {**SCENARIOS[_d]["params"], "mushr_sigma_hit_px": float(_sh)}}
+# Stage 5: beam count on the defaults (squash_ref_beams 60 keeps the total sharpness): odom_{pf,gps}__nb<beams>.
+for _nb in (64, 128, 256, 512):
+    for _b, _d in (("odom_pf", "def_pf"), ("odom_gps", "def_gps")):
+        SCENARIOS[f"{_b}__nb{_nb}"] = {**SCENARIOS[_d], "params": {**SCENARIOS[_d]["params"], "beam_samples": _nb}}
