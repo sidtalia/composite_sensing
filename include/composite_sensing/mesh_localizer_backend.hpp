@@ -25,7 +25,7 @@ struct MushrPfParams
   double twist_v_noise{0.02};   // m/s, each body axis, per odom step
   double twist_w_noise{0.02};   // rad/s, each body axis, per odom step
   // Tracking fixed noises, per odom step (bag 0830 sweep, 2026-12-24; mushr KM_X/Y 0.03, KM_THETA 0.1).
-  double xy_fix_noise{0.03};     // m, map frame
+  double xy_fix_noise{0.03};     // m, map frame (0.001 tested 2026-12-24: drifts, false kidnap alarms)
   double theta_fix_noise{0.003}; // rad about map z
   double z_fix_noise{0.0075};    // 6-DoF extension (mushr is 2-D): m
   double rp_fix_noise{0.0025};   // 6-DoF extension: roll/pitch rad

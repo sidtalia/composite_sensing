@@ -26,6 +26,7 @@
 #include "composite_sensing/micp_l_backend.hpp"
 #include "composite_sensing/particle_filter_backend.hpp"
 #include "composite_sensing/odom_steps.hpp"
+#include "composite_sensing/map_odom_lowpass.hpp"
 
 namespace composite_sensing
 {
@@ -149,6 +150,7 @@ private:
   bool have_last_odom_{false};
   tf2::Transform last_odom_base_{};
   int64_t last_odom_ns_{0};
+  MapOdomLowpass map_odom_lp_;  // map_odom_lowpass_tau_s: low-pass on the published map<-odom
   OdomStampQueue odom_stamps_;  // odom<-base stamps seen on /tf (for the per-odom-step motion model)
   rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr odom_stamp_sub_;
   bool waiting_for_hunt_{false};

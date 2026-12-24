@@ -273,3 +273,9 @@ SCENARIOS["def_kid_none"] = {**SCENARIOS["kid_none"], "params": _DKD}
 SCENARIOS["def_kid_start"] = {**SCENARIOS["kid_start"], "params": _DKD}
 SCENARIOS["def_kid_mid"] = {**SCENARIOS["kid_mid"], "params": {**_DKD, "init_from_tf": False, "wait_for_aruco_hunt": True,
                                                                  "init_tf_parent": "aruco_map"}}
+# Output low-pass on the published map<-odom (the PF does not see it), on the defaults: odom_{pf,gps}__lp<tau>.
+for _tau in (0.5, 1, 2):
+    SCENARIOS[f"odom_pf__lp{_tau:g}"] = {**SCENARIOS["def_pf"],
+                                        "params": {**SCENARIOS["def_pf"]["params"], "map_odom_lowpass_tau_s": float(_tau)}}
+    SCENARIOS[f"odom_gps__lp{_tau:g}"] = {**SCENARIOS["def_gps"],
+                                         "params": {**SCENARIOS["def_gps"]["params"], "map_odom_lowpass_tau_s": float(_tau)}}

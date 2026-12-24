@@ -272,6 +272,7 @@ MeshPfNode::MeshPfNode(const rclcpp::NodeOptions & options)
       ready_to_seed_ = false;
       saw_hunt_ = false;
       have_last_odom_ = false;
+      map_odom_lp_.reset();
       RCLCPP_INFO(get_logger(), "mesh_pf: global_init() (particle filter)");
     });
   reset_srv_ = create_service<std_srvs::srv::Empty>(
@@ -473,6 +474,7 @@ void MeshPfNode::declare_params()
   handoff_yaw_std_rad_ = declare_parameter<double>("handoff_yaw_std_deg", 1.0) * M_PI / 180.0;
   handoff_min_scans_ = declare_parameter<int>("handoff_min_scans", 10);
   handoff_max_scans_ = declare_parameter<int>("handoff_max_scans", 150);
+  map_odom_lp_.set_tau(declare_parameter<double>("map_odom_lowpass_tau_s", 0.0));
   debug_odom_drift_ = declare_parameter<bool>("debug_odom_drift", false);
   debug_odom_drift_trans_std_m_ =
     declare_parameter<double>("debug_odom_drift_trans_std_m", 0.005);
@@ -494,6 +496,7 @@ void MeshPfNode::reset_wait()
   ready_to_seed_ = false;
   seed_wait_started_ = false;
   have_last_odom_ = false;
+  map_odom_lp_.reset();
   debug_odom_drift_tx_ = 0.0;
   debug_odom_drift_ty_ = 0.0;
   debug_odom_drift_tz_ = 0.0;
@@ -604,6 +607,7 @@ bool MeshPfNode::seed_from_map_odom(
   waiting_for_hunt_ = false;
   ready_to_seed_ = false;
   have_last_odom_ = false;
+  map_odom_lp_.reset();
   debug_odom_drift_tx_ = 0.0;
   debug_odom_drift_ty_ = 0.0;
   debug_odom_drift_tz_ = 0.0;
@@ -834,6 +838,7 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
         active_ = pf_.get();
         seeded_ = true;
         have_last_odom_ = false;
+        map_odom_lp_.reset();
         RCLCPP_WARN(
           get_logger(),
           "mesh_pf: no %s←%s after %.1fs, falling back to init_bb",
@@ -879,6 +884,9 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
                dynamic_cast<ParticleFilterBackend *>(active_))
   {
     const auto t = pf_backend->last_timing();
+    if (t.relocalizing) {
+      map_odom_lp_.reset();  // the search's result is taken as is, then smoothed again
+    }
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 2000,
       "mesh_pf infer: mode=%s pf_model=%s particles=%zu odom_tf=%d raycast=%.2fms "
@@ -939,7 +947,8 @@ void MeshPfNode::publish_map_odom(const PoseMap & pose, const rclcpp::Time & sta
   const tf2::Transform T_odom_base(
     tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w),
     tf2::Vector3(t.translation.x, t.translation.y, t.translation.z));
-  const tf2::Transform T_map_odom = T_map_base * T_odom_base.inverse();
+  const tf2::Transform T_map_odom =
+    map_odom_lp_.update(T_map_base * T_odom_base.inverse(), stamp.nanoseconds());
 
   geometry_msgs::msg::TransformStamped out;
   out.header.stamp = rclcpp::Time(0, 0, get_clock()->get_clock_type());

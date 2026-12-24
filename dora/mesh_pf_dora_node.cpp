@@ -44,6 +44,7 @@
 #include <tf2/exceptions.hpp>
 
 #include "composite_sensing/odom_steps.hpp"
+#include "composite_sensing/map_odom_lowpass.hpp"
 #include "composite_sensing/constant_twist_mesh_pf_backend.hpp"
 #include "composite_sensing/mushr_pf_general_backend.hpp"
 #include "composite_sensing/mushr_pf_params.hpp"
@@ -430,6 +431,7 @@ public:
       ready_to_seed_ = false;
       saw_hunt_ = false;
       have_last_odom_ = false;
+      map_odom_lp_.reset();
       LOG_INFO("mesh_pf: global_init() (particle filter)");
     } else if (id == "reset") {
       reset_wait();
@@ -585,6 +587,7 @@ private:
     beam_samples_ = P_.i("beam_samples", 64);
     max_ray_range_m_ = P_.d("max_ray_range_m", 50.0);
     debug_particles_n_ = P_.i("debug_particles_n", 0);
+    map_odom_lp_.set_tau(P_.d("map_odom_lowpass_tau_s", 0.0));
     global_init_on_start_ = P_.b("global_init_on_start", true);
     raycast_backend_ = P_.s("raycast_backend", "auto");
     init_bb_ = {
@@ -693,6 +696,7 @@ private:
     ready_to_seed_ = false;
     seed_wait_started_ = false;
     have_last_odom_ = false;
+    map_odom_lp_.reset();
     debug_odom_drift_tx_ = 0.0;
     debug_odom_drift_ty_ = 0.0;
     debug_odom_drift_tz_ = 0.0;
@@ -783,6 +787,7 @@ private:
     waiting_for_hunt_ = false;
     ready_to_seed_ = false;
     have_last_odom_ = false;
+    map_odom_lp_.reset();
     debug_odom_drift_tx_ = 0.0;
     debug_odom_drift_ty_ = 0.0;
     debug_odom_drift_tz_ = 0.0;
@@ -992,6 +997,7 @@ private:
           active_ = pf_.get();
           seeded_ = true;
           have_last_odom_ = false;
+          map_odom_lp_.reset();
           LOG_WARN(
             "mesh_pf: no %s←%s after %.1fs, falling back to init_bb",
             init_tf_parent_.c_str(), init_tf_child_.c_str(), waited);
@@ -1051,6 +1057,9 @@ private:
       }
       pf_conf = t.log_conf_per_beam;
       pf_reloc = t.relocalizing;
+      if (t.relocalizing) {
+        map_odom_lp_.reset();  // the search's result is taken as is, then smoothed again
+      }
       if (thr_infer_.ok(2000)) {
         LOG_INFO(
           "mesh_pf infer: mode=%s pf_model=%s particles=%zu beams=%zu conf=%.3f odom_tf=%d raycast=%.2fms "
@@ -1108,7 +1117,7 @@ private:
     const tf2::Transform T_odom_base(
       tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w),
       tf2::Vector3(t.translation.x, t.translation.y, t.translation.z));
-    const tf2::Transform T_map_odom = T_map_base * T_odom_base.inverse();
+    const tf2::Transform T_map_odom = map_odom_lp_.update(T_map_base * T_odom_base.inverse(), stamp);
 
     TransformStamped out;
     set_stamp(out, 0);
@@ -1172,6 +1181,7 @@ private:
   int num_particles_{100000};
   int beam_samples_{64};
   double max_ray_range_m_{50.0};
+  MapOdomLowpass map_odom_lp_;       // map_odom_lowpass_tau_s: low-pass on the published map<-odom
   int debug_particles_n_{0};          // > 0: send that many PF particles per scan on "particles" (debug viz)
   std::vector<float> particles_buf_;
   bool global_init_on_start_{true};
