@@ -10,6 +10,9 @@ nodes:
       map_odom:
         source: mesh_pf/map_odom
         queue_size: 100
+      particles:
+        source: mesh_pf/particles
+        queue_size: 100
     outputs: [odom, lidar, map_odom_tf, hunting, map_odom_pose, trigger, done]
   - id: mesh_pf
     path: __NODE__
@@ -28,4 +31,4 @@ nodes:
       trigger: fake/trigger
       done: fake/done
       tick: dora/timer/millis/10
-    outputs: [mesh_pose, map_odom, status]
+    outputs: [mesh_pose, map_odom, status, particles]

@@ -663,4 +663,19 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   return mean;
 }
 
+void MushrPfGeneralBackend::snapshot(size_t n, std::vector<float> & out) const
+{
+  std::lock_guard<std::mutex> lock(mu_);
+  const size_t N = particles_.size();
+  n = std::min(n, N);
+  for (size_t i = 0; i < n; ++i) {
+    const Particle & p = particles_[i * N / n];
+    const Eigen::Vector3d x = p.q * Eigen::Vector3d::UnitX();
+    out.push_back(static_cast<float>(p.p.x()));
+    out.push_back(static_cast<float>(p.p.y()));
+    out.push_back(static_cast<float>(p.p.z()));
+    out.push_back(static_cast<float>(std::atan2(x.y(), x.x())));
+  }
+}
+
 }  // namespace composite_sensing

@@ -131,6 +131,9 @@ def params(inp, scenario, map_file, extra=None):
          "use_quat_extrinsic": True, "quat": {"x": float(q[0]), "y": float(q[1]), "z": float(q[2]), "w": float(q[3])}}
     p.update(SCENARIOS[scenario]["params"])
     p.update(extra or {})
+    if "init_bb6" in inp and not p.get("init_from_tf", False):   # per-input search box (e.g. a GPS fix +- 2 m)
+        b = [float(v) for v in inp["init_bb6"]]
+        p["init_bb"] = dict(zip(("xmin", "ymin", "zmin", "xmax", "ymax", "zmax"), b))
     return {"mesh_pf": {"ros__parameters": p}}
 
 
@@ -207,3 +210,12 @@ for _k in ("b60", "ref60"):
                                                                     "mushr_global_regional": True}}
 for _s in ("kid_none", "kid_start", "kid_mid"):
     SCENARIOS[f"{_s}_ref60"]["params"]["mushr_kidnap_log_conf_per_beam"] = -5.5
+# GPS-style start: the input carries init_bb6 (a +-2 m box around a fix ~1 m off); global init, unknown heading.
+for _k, _v in {"lit": {}, "b60": {"beam_samples": 60}, "ref60": {"mushr_squash_ref_beams": 60.0}}.items():
+    SCENARIOS[f"gps_{_k}"] = {"params": {**_MUSHR, "init_from_tf": False, "wait_for_aruco_hunt": False,
+                                         "global_init_on_start": True, "num_particles": 1024, **_v},
+                              "start": [], "before_cloud": {}}
+# Same GPS-style starts with 256 particles per scan dumped for the video (debug_particles_n).
+for _k in ("lit", "b60", "ref60"):
+    SCENARIOS[f"gps_{_k}_viz"] = {**SCENARIOS[f"gps_{_k}"],
+                                  "params": {**SCENARIOS[f"gps_{_k}"]["params"], "debug_particles_n": 256}}

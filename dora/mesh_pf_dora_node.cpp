@@ -450,7 +450,16 @@ private:
     dm::Message m = std::move(*pending_);
     pending_.reset();
     st_ = Status{};
+    particles_buf_.clear();
     cloud_callback(m.body);
+    if (debug_particles_n_ > 0 && !particles_buf_.empty()) {   // debug viz only; off in live dataflows
+      const int64_t np = static_cast<int64_t>(particles_buf_.size() / 4);
+      io_->send(
+        "particles", dm::encode(
+          "mesh_pf_particles", {
+            {"stamp_ns", dm::arr_i64(m.body["stamp_ns"].i64())},
+            {"xyzyaw", dm::arr_nd(particles_buf_.data(), particles_buf_.size() * sizeof(float), {np, 4}, "<f4")}}));
+    }
     io_->send(
       "status", dm::encode(
         "mesh_pf_status", {
@@ -566,6 +575,7 @@ private:
     tracking_particles_ = P_.i("tracking_particles", 10000);
     beam_samples_ = P_.i("beam_samples", 64);
     max_ray_range_m_ = P_.d("max_ray_range_m", 50.0);
+    debug_particles_n_ = P_.i("debug_particles_n", 0);
     global_init_on_start_ = P_.b("global_init_on_start", true);
     raycast_backend_ = P_.s("raycast_backend", "auto");
     init_bb_ = {
@@ -1010,6 +1020,10 @@ private:
       mode = t.relocalizing ? "relocalizing" : (pf_backend->tracking() ? "tracking" : "global");
       localize_ms = t.localize_ms;
       inliers = t.n_beams;
+      particles_buf_.clear();
+      if (debug_particles_n_ > 0) {
+        pf_backend->snapshot(static_cast<size_t>(debug_particles_n_), particles_buf_);
+      }
       pf_conf = t.log_conf_per_beam;
       pf_reloc = t.relocalizing;
       if (thr_infer_.ok(2000)) {
@@ -1133,6 +1147,8 @@ private:
   int num_particles_{100000};
   int beam_samples_{64};
   double max_ray_range_m_{50.0};
+  int debug_particles_n_{0};          // > 0: send that many PF particles per scan on "particles" (debug viz)
+  std::vector<float> particles_buf_;
   bool global_init_on_start_{true};
   std::array<double, 6> init_bb_{-20, -20, 0, 20, 20, 2};
   std::array<double, 2> init_roll_{-0.7853981633974483, 0.7853981633974483};

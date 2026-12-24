@@ -54,6 +54,7 @@ public:
   bool tracking() const override { return tracking_; }
   Timing last_timing() const override { return last_timing_; }
   const char * model_name() const override { return "mushr"; }
+  void snapshot(size_t n, std::vector<float> & out) const override;
 
   /** Last scan: log(mean squashed weight) / (squash * beams), beams used, regional search active. */
   double last_log_conf_per_beam() const { return last_log_conf_per_beam_; }

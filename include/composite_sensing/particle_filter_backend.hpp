@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "composite_sensing/mesh_localizer_backend.hpp"
 
@@ -32,6 +33,8 @@ public:
   virtual size_t particle_count() const = 0;
   virtual bool tracking() const = 0;
   virtual Timing last_timing() const = 0;
+  /** Debug: up to n particles (evenly strided) as x, y, z, yaw (map frame), appended to out. Default: none. */
+  virtual void snapshot(size_t /*n*/, std::vector<float> & /*out*/) const {}
   /** Short name for logs: "mesh" or "mushr". */
   virtual const char * model_name() const = 0;
 };
