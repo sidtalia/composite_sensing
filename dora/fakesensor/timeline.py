@@ -279,3 +279,7 @@ for _tau in (0.5, 1, 2):
                                         "params": {**SCENARIOS["def_pf"]["params"], "map_odom_lowpass_tau_s": float(_tau)}}
     SCENARIOS[f"odom_gps__lp{_tau:g}"] = {**SCENARIOS["def_gps"],
                                          "params": {**SCENARIOS["def_gps"]["params"], "map_odom_lowpass_tau_s": float(_tau)}}
+# Stage 4: sigma_hit (range bins of 0.05 m; default 8 = 0.4 m) on the defaults: odom_{pf,gps}__sh<px>.
+for _sh in (1, 2, 4, 16):
+    for _b, _d in (("odom_pf", "def_pf"), ("odom_gps", "def_gps")):
+        SCENARIOS[f"{_b}__sh{_sh}"] = {**SCENARIOS[_d], "params": {**SCENARIOS[_d]["params"], "mushr_sigma_hit_px": float(_sh)}}
