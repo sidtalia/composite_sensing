@@ -225,7 +225,10 @@ for _k in ("lit", "b60", "ref60"):
 # ---- mushr PF, per-odom-step motion model (6-DoF twist noise + fixed noise per odom message), ref60 default.
 # odom_pf = seeded full-bag track; odom_gps = +-2 m GPS-box start. Noise sweep: one parameter at a time around the
 # defaults (twist v/w 0.02, xy 0.03, theta 0.05, z 0.03, rp 0.01 per odom step); name = base + "__" + key + "_" + value.
-_PFO = {**SCENARIOS["track_pf_mesh"]["params"], "pf_model": "mushr", "mushr_base_height_m": 0.42}
+_PFD = {**SCENARIOS["track_pf_mesh"]["params"], "pf_model": "mushr", "mushr_base_height_m": 0.42}  # node defaults
+# Stage-1/2 base: the noise defaults those sweeps ran with (pinned; the defaults changed after stage 3).
+_PFO = {**_PFD, "mushr_theta_fix_noise": 0.05, "mushr_z_fix_noise": 0.03, "mushr_rp_fix_noise": 0.01,
+        "mushr_anneal_tau_s": 0.0}
 SCENARIOS["odom_pf"] = {**SCENARIOS["track"], "params": _PFO}
 SCENARIOS["odom_gps"] = {"params": {**_PFO, "init_from_tf": False, "wait_for_aruco_hunt": False,
                                     "global_init_on_start": True, "num_particles": 1024},
@@ -254,3 +257,19 @@ for _b in ("odom_pf", "odom_gps"):
                 **SCENARIOS[_b], "params": {**SCENARIOS[_b]["params"], "mushr_theta_fix_noise": _t,
                                             "mushr_rp_fix_noise": 0.0025, "mushr_z_fix_noise": 0.0075,
                                             "mushr_anneal_tau_s": float(_tau)}}
+
+# ---- Defaults (theta 0.003, rp 0.0025, z 0.0075, xy 0.03 per odom step; anneal tau 3 s from the init set).
+SCENARIOS["def_pf"] = {**SCENARIOS["track"], "params": _PFD}
+SCENARIOS["def_gps"] = {"params": {**_PFD, "init_from_tf": False, "wait_for_aruco_hunt": False,
+                                   "global_init_on_start": True, "num_particles": 1024},
+                        "start": [], "before_cloud": {}}
+SCENARIOS["def_gps_viz"] = {**SCENARIOS["def_gps"], "params": {**SCENARIOS["def_gps"]["params"], "debug_particles_n": 256}}
+# Kidnap threshold calibration (detection off: read the statistic) and checks (detection on, threshold below).
+DEF_KIDNAP_THR = -5.35  # def_cal_ok min -5.30 (3 runs), def_cal_bad median -5.38
+SCENARIOS["def_cal_ok"] = {**SCENARIOS["track"], "params": _PFD}
+SCENARIOS["def_cal_bad"] = {**SCENARIOS["track"], "params": _PFD, "start": [("seed_tf", "seed_kidnapped")]}
+_DKD = {**_PFD, "mushr_kidnap_detect": True, "mushr_kidnap_log_conf_per_beam": DEF_KIDNAP_THR, **_bb(22, 40.0, 86.0)}
+SCENARIOS["def_kid_none"] = {**SCENARIOS["kid_none"], "params": _DKD}
+SCENARIOS["def_kid_start"] = {**SCENARIOS["kid_start"], "params": _DKD}
+SCENARIOS["def_kid_mid"] = {**SCENARIOS["kid_mid"], "params": {**_DKD, "init_from_tf": False, "wait_for_aruco_hunt": True,
+                                                                 "init_tf_parent": "aruco_map"}}

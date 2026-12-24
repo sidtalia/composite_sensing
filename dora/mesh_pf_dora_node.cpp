@@ -382,6 +382,13 @@ public:
         tf_buffer_->setTransform(
           pose7_to_ts(b["pose"].nd(), odom_frame_, base_frame_, ns), "dora", false);
       }
+      // The PF steps through every odom message; a gap means dropped samples (dora queue_size default 10 at
+      // 200 Hz): set the odom input's queue_size to 1000 in the dataflow.
+      if (latest_odom_ns_ > 0 && ns - latest_odom_ns_ > 50'000'000 && thr_odom_gap_.ok(5000)) {
+        LOG_WARN(
+          "mesh_pf: odom gap %.1f ms (dropped odom? set the odom input queue_size to 1000)",
+          (ns - latest_odom_ns_) * 1e-6);
+      }
       odom_stamps_.push(ns);
       latest_odom_ns_ = std::max(latest_odom_ns_, ns);
       have_odom_ = true;
@@ -1243,7 +1250,7 @@ private:
   bool have_odom_{false};
   std::optional<dm::Message> pending_;
   Clock::time_point pending_since_{};
-  Throttle thr_seed_odom_, thr_seed_tf_, thr_drift_, thr_delta_, thr_infer_, thr_map_odom_;
+  Throttle thr_seed_odom_, thr_seed_tf_, thr_drift_, thr_delta_, thr_infer_, thr_map_odom_, thr_odom_gap_;
 };
 
 }  // namespace composite_sensing

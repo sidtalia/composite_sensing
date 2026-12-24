@@ -24,16 +24,17 @@ struct MushrPfParams
   double odom_hz{200.0};
   double twist_v_noise{0.02};   // m/s, each body axis, per odom step
   double twist_w_noise{0.02};   // rad/s, each body axis, per odom step
-  double xy_fix_noise{0.03};    // KM_X/Y_FIX_NOISE, m, map frame, per odom step
-  double theta_fix_noise{0.05}; // rad about map z, per odom step (mushr KM_THETA_FIX_NOISE: 0.1)
-  double z_fix_noise{0.03};     // 6-DoF extension (mushr is 2-D): m, per odom step
-  double rp_fix_noise{0.01};    // 6-DoF extension: roll/pitch rad, per odom step
+  // Tracking fixed noises, per odom step (bag 0830 sweep, 2026-12-24; mushr KM_X/Y 0.03, KM_THETA 0.1).
+  double xy_fix_noise{0.03};     // m, map frame
+  double theta_fix_noise{0.003}; // rad about map z
+  double z_fix_noise{0.0075};    // 6-DoF extension (mushr is 2-D): m
+  double rp_fix_noise{0.0025};   // 6-DoF extension: roll/pitch rad
   /**
    * Annealing: after every (re)initialisation (seed, global init, regional search) the fixed noises start at the
    * init_* values and decay geometrically to the values above: sigma(t) = trk * (init / trk)^exp(-t / tau).
    * anneal_tau_s 0 = off (the values above from the start).
    */
-  double anneal_tau_s{0.0};
+  double anneal_tau_s{3.0};
   double init_xy_fix_noise{0.03};
   double init_theta_fix_noise{0.05};
   double init_z_fix_noise{0.03};
@@ -57,7 +58,9 @@ struct MushrPfParams
   /** Kidnapped detection + regional global localization (in mushr_pf it only runs after a global localization). */
   bool kidnap_detect{false};
   /** Threshold on the moving mean of log(mean squashed weight) / (squash * beams): mushr's 1e-20 at 60 rays, 0.2. */
-  double kidnap_log_conf_per_beam{-5.5};  // calibrated for ref60 on bag 0830 (literal mushr 1e-20: -3.8376)
+  // Calibrated on bag 0830 with the defaults (2026-12-24): correct runs min -5.30, kidnapped seed median -5.38.
+  // (literal mushr 1e-20: -3.8376)
+  double kidnap_log_conf_per_beam{-5.35};
   int conf_history{10};
   int regions{25};
   int regional_rounds{5};
