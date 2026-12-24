@@ -18,10 +18,9 @@ void read_mushr_pf_params(std::string & pf_model, MushrPfParams & m, D d, I i, S
   if (pf_model != "mesh" && pf_model != "mushr") {
     pf_model = "mesh";
   }
-  m.motion_hz = d("mushr_motion_hz", m.motion_hz);
-  m.v_noise = d("mushr_v_noise", m.v_noise);
-  m.delta_noise = d("mushr_delta_noise", m.delta_noise);
-  m.car_length = d("mushr_car_length", m.car_length);
+  m.odom_hz = d("mushr_odom_hz", m.odom_hz);
+  m.twist_v_noise = d("mushr_twist_v_noise", m.twist_v_noise);
+  m.twist_w_noise = d("mushr_twist_w_noise", m.twist_w_noise);
   m.xy_fix_noise = d("mushr_xy_fix_noise", m.xy_fix_noise);
   m.theta_fix_noise = d("mushr_theta_fix_noise", m.theta_fix_noise);
   m.z_fix_noise = d("mushr_z_fix_noise", m.z_fix_noise);

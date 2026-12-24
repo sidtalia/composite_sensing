@@ -20,9 +20,9 @@ namespace composite_sensing
  * Same inputs and outputs as ConstantTwistMeshPfBackend: odom delta in, map<-base mean + 6x6 covariance out.
  *
  * The math in between is mushr_pf's:
- *  - motion: the odom delta replaces the kinematic car model; it is split into substeps at mushr_motion_hz (mushr runs
- *    its motion model on every 50 Hz VESC message) and each substep gets mushr's noise: speed noise along the motion,
- *    steering noise as yaw noise |ds| * delta_noise / car_length, then fixed x/y (map) and yaw (map z) noise.
+ *  - motion: one step per odom message between the two scans (mushr runs its motion model on every VESC message).
+ *    The car model is gone: each step's 6-DoF body twist (v = dp/dt, w = log(dq)/dt) gets white noise
+ *    (twist_v_noise m/s, twist_w_noise rad/s per axis), then mushr's fixed x/y (map) and yaw (map z) noise;
  *    z and roll/pitch fixed noise are the 6-DoF extension.
  *  - beams: valid returns only (0.01 m < r < max range), evenly spaced in angle (azimuth x elevation cells).
  *  - per-ray model: the precomputed p(r | d) table (z_hit Gaussian, z_short, z_max, z_rand; columns normalised),

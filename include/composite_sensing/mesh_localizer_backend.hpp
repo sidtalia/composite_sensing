@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "composite_sensing/lidar_device.hpp"
 
@@ -15,15 +16,18 @@ namespace composite_sensing
  */
 struct MushrPfParams
 {
-  /** Motion substeps per second: mushr_pf runs its motion model on each VESC state message (vesc_driver: 50 Hz). */
-  double motion_hz{50.0};
-  double v_noise{0.4};          // KM_V_NOISE, m/s, along the direction of motion
-  double delta_noise{0.2};      // KM_DELTA_NOISE, rad of steering -> yaw noise |ds| * delta_noise / car_length
-  double car_length{0.33};      // car_length (wheelbase), m
-  double xy_fix_noise{0.03};    // KM_X/Y_FIX_NOISE, m, map frame, per substep
-  double theta_fix_noise{0.1};  // KM_THETA_FIX_NOISE, rad about map z, per substep
-  double z_fix_noise{0.03};     // 6-DoF extension (mushr is 2-D): m, per substep
-  double rp_fix_noise{0.01};    // 6-DoF extension: roll/pitch rad, per substep
+  /**
+   * Motion: one step per odom message between two scans (mushr_pf: one per VESC message). Each step's 6-DoF body
+   * twist gets white noise, then the fixed noises below are added. odom_hz only splits a delta that arrives without
+   * its odom steps (no odom queue in the caller).
+   */
+  double odom_hz{200.0};
+  double twist_v_noise{0.02};   // m/s, each body axis, per odom step
+  double twist_w_noise{0.02};   // rad/s, each body axis, per odom step
+  double xy_fix_noise{0.03};    // KM_X/Y_FIX_NOISE, m, map frame, per odom step
+  double theta_fix_noise{0.05}; // rad about map z, per odom step (mushr KM_THETA_FIX_NOISE: 0.1)
+  double z_fix_noise{0.03};     // 6-DoF extension (mushr is 2-D): m, per odom step
+  double rp_fix_noise{0.01};    // 6-DoF extension: roll/pitch rad, per odom step
   double z_hit{0.80};
   double z_short{0.1};
   double z_max{0.05};
@@ -67,11 +71,20 @@ struct PoseMap
 };
 
 /** Incremental odom: T_base(t−1)←base(t), motion in the previous body frame. */
+struct OdomStep
+{
+  double dt{0.0};  // s
+  std::array<double, 3> translation{0, 0, 0};       // in the body frame at the start of the step
+  std::array<double, 4> rotation_xyzw{0, 0, 0, 1};
+};
+
 struct OdomDelta
 {
   bool valid{false};
   std::array<double, 3> translation{0, 0, 0};
   std::array<double, 4> rotation_xyzw{0, 0, 0, 1};
+  /** The odom messages between the two scans, in order; they compose to translation/rotation. May be empty. */
+  std::vector<OdomStep> steps;
 };
 
 struct MeshLocalizerConfig

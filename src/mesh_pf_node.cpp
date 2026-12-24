@@ -238,6 +238,15 @@ MeshPfNode::MeshPfNode(const rclcpp::NodeOptions & options)
   if (publish_tf_ || init_from_tf_ || tracking_use_odom_tf_ || wait_for_aruco_hunt_) {
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
+    odom_stamp_sub_ = create_subscription<tf2_msgs::msg::TFMessage>(
+      "/tf", rclcpp::QoS(100),
+      [this](const tf2_msgs::msg::TFMessage::SharedPtr m) {
+        for (const auto & t : m->transforms) {
+          if (t.header.frame_id == odom_frame_ && t.child_frame_id == base_frame_) {
+            odom_stamps_.push(rclcpp::Time(t.header.stamp).nanoseconds());
+          }
+        }
+      });
   }
   if (publish_tf_) {
     tf_static_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
@@ -773,8 +782,24 @@ OdomDelta MeshPfNode::lookup_odom_delta(const rclcpp::Time & stamp)
     out.translation = {p.x(), p.y(), p.z()};
     out.rotation_xyzw = {q.x(), q.y(), q.z(), q.w()};
     out.valid = true;
+    // Every odom message between the two scans (exact samples, no interpolation), for the per-step motion model.
+    out.steps = odom_steps(
+      odom_stamps_, last_odom_ns_, last_odom_base_, stamp.nanoseconds(), T_curr,
+      [this](int64_t ns, tf2::Transform & T) {
+        geometry_msgs::msg::TransformStamped ts;
+        try {
+          ts = tf_buffer_->lookupTransform(odom_frame_, base_frame_, rclcpp::Time(ns, RCL_ROS_TIME));
+        } catch (const tf2::TransformException &) {
+          return false;
+        }
+        apply_debug_odom_drift(&ts);
+        T = stamped_to_tf(ts);
+        return true;
+      });
   }
+  odom_stamps_.prune(stamp.nanoseconds());
   last_odom_base_ = T_curr;
+  last_odom_ns_ = stamp.nanoseconds();
   have_last_odom_ = true;
   return out;
 }

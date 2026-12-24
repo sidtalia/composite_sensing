@@ -264,34 +264,53 @@ void MushrPfGeneralBackend::reset()
 
 void MushrPfGeneralBackend::motion_update(double dt, const OdomDelta & odom, std::vector<Particle> & ps)
 {
-  // mushr KinematicMotionModel.apply_motion_model(), once per VESC message. The odom delta over this scan is split
-  // into k substeps; each gets: speed noise along the motion, steering noise as yaw (linearised at delta ~ 0:
-  // dyaw = ds * tan(delta) / L), then fixed x/y/z (map frame) noise, fixed yaw about map z, fixed roll/pitch.
-  if (dt <= 0.0 || dt > 1.0) {
-    dt = 1.0 / std::max(1.0, cfg_.localize_hz);
+  // mushr KinematicMotionModel.apply_motion_model() once per odom message, with the car model replaced by the odom
+  // step: body twist + white noise (6-DoF), then fixed x/y/z (map frame), yaw about map z, roll/pitch (body).
+  std::vector<OdomStep> steps;
+  if (odom.valid && !odom.steps.empty()) {
+    steps = odom.steps;
+  } else {
+    // No odom steps (no queue in the caller, or no odom): split the delta (or no motion) evenly at odom_hz.
+    if (dt <= 0.0 || dt > 1.0) {
+      dt = 1.0 / std::max(1.0, cfg_.localize_hz);
+    }
+    const int k = std::max(1, static_cast<int>(std::lround(dt * cfg_.mushr.odom_hz)));
+    OdomStep s;
+    s.dt = dt / static_cast<double>(k);
+    if (odom.valid) {
+      const Eigen::Quaterniond dq = q_xyzw(
+        odom.rotation_xyzw[0], odom.rotation_xyzw[1], odom.rotation_xyzw[2], odom.rotation_xyzw[3]);
+      const Eigen::Quaterniond dq_s = Eigen::Quaterniond::Identity().slerp(1.0 / static_cast<double>(k), dq).normalized();
+      // k equal screw steps compose to the delta: t_s solves sum_j R_s^j t_s = t.
+      Eigen::Matrix3d sum = Eigen::Matrix3d::Zero();
+      Eigen::Matrix3d Rj = Eigen::Matrix3d::Identity();
+      for (int j = 0; j < k; ++j) {
+        sum += Rj;
+        Rj = Rj * dq_s.toRotationMatrix();
+      }
+      const Eigen::Vector3d t_s =
+        sum.colPivHouseholderQr().solve(Eigen::Vector3d(odom.translation[0], odom.translation[1], odom.translation[2]));
+      s.translation = {t_s.x(), t_s.y(), t_s.z()};
+      s.rotation_xyzw = {dq_s.x(), dq_s.y(), dq_s.z(), dq_s.w()};
+    }
+    steps.assign(static_cast<size_t>(k), s);
   }
-  const int k = std::max(1, static_cast<int>(std::lround(dt * cfg_.mushr.motion_hz)));
-  const double dt_s = dt / static_cast<double>(k);
-
-  Eigen::Vector3d dp_s(0, 0, 0);
-  Eigen::Quaterniond dq_s = Eigen::Quaterniond::Identity();
-  if (odom.valid) {
-    dp_s = Eigen::Vector3d(odom.translation[0], odom.translation[1], odom.translation[2]) / static_cast<double>(k);
-    const Eigen::Quaterniond dq = q_xyzw(
-      odom.rotation_xyzw[0], odom.rotation_xyzw[1], odom.rotation_xyzw[2], odom.rotation_xyzw[3]);
-    dq_s = Eigen::Quaterniond::Identity().slerp(1.0 / static_cast<double>(k), dq).normalized();
-  }
-  const Eigen::Vector3d u = dp_s.norm() > 1e-9 ? Eigen::Vector3d(dp_s.normalized()) : Eigen::Vector3d::UnitX();
 
   std::normal_distribution<double> n01(0.0, 1.0);
-  const double sv = cfg_.mushr.v_noise * dt_s;
-  const double sd = cfg_.mushr.delta_noise / std::max(1e-6, cfg_.mushr.car_length);
-  for (auto & p : ps) {
-    for (int s = 0; s < k; ++s) {
-      const Eigen::Vector3d d = dp_s + (sv * n01(rng_)) * u;
-      const double yaw_n = d.norm() * sd * n01(rng_);
-      p.p += p.q * d;
-      p.q = p.q * dq_s * rot_z(yaw_n);
+  const double sv = cfg_.mushr.twist_v_noise;
+  const double sw = cfg_.mushr.twist_w_noise;
+  for (const auto & st : steps) {
+    const double h = std::max(st.dt, 1e-6);
+    const Eigen::Vector3d dp(st.translation[0], st.translation[1], st.translation[2]);
+    const Eigen::Quaterniond dq = q_xyzw(st.rotation_xyzw[0], st.rotation_xyzw[1], st.rotation_xyzw[2], st.rotation_xyzw[3]);
+    const Eigen::AngleAxisd aa(dq);
+    const Eigen::Vector3d w = aa.axis() * aa.angle() / h;   // body twist of this step
+    const Eigen::Vector3d v = dp / h;
+    for (auto & p : ps) {
+      const Eigen::Vector3d vn = v + sv * Eigen::Vector3d(n01(rng_), n01(rng_), n01(rng_));
+      const Eigen::Vector3d wn = w + sw * Eigen::Vector3d(n01(rng_), n01(rng_), n01(rng_));
+      p.p += p.q * (vn * h);
+      p.q = p.q * rotvec_to_quat(wn * h);
       p.p.x() += cfg_.mushr.xy_fix_noise * n01(rng_);
       p.p.y() += cfg_.mushr.xy_fix_noise * n01(rng_);
       p.p.z() += cfg_.mushr.z_fix_noise * n01(rng_);

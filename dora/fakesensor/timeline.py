@@ -157,7 +157,7 @@ SCENARIOS["tf_vk"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["params"],
 # A/B: mesh PF vs mushr PF general (pf_model), live PF size (1024 x 1024, Vulkan). Hound: wheelbase 0.552 m,
 # base_link 0.42 m above the ground (dbxle_2_0.xml). mushr60: mushr_pf's ray count (~60).
 # mushr_squash_ref_beams 0 pins these scenarios to the literal squash they were run with (the default is now 60).
-HOUND_MUSHR = {"pf_model": "mushr", "mushr_car_length": 0.552, "mushr_base_height_m": 0.42,
+HOUND_MUSHR = {"pf_model": "mushr", "mushr_base_height_m": 0.42,
                "mushr_squash_ref_beams": 0.0}
 SCENARIOS["track_pf_mesh"] = {**SCENARIOS["track"], "params": {**SCENARIOS["track"]["params"],
                                                                 "tracking_backend": "pf", **LIVE}}
@@ -221,3 +221,19 @@ for _k, _v in {"lit": {}, "b60": {"beam_samples": 60}, "ref60": {"mushr_squash_r
 for _k in ("lit", "b60", "ref60"):
     SCENARIOS[f"gps_{_k}_viz"] = {**SCENARIOS[f"gps_{_k}"],
                                   "params": {**SCENARIOS[f"gps_{_k}"]["params"], "debug_particles_n": 256}}
+
+# ---- mushr PF, per-odom-step motion model (6-DoF twist noise + fixed noise per odom message), ref60 default.
+# odom_pf = seeded full-bag track; odom_gps = +-2 m GPS-box start. Noise sweep: one parameter at a time around the
+# defaults (twist v/w 0.02, xy 0.03, theta 0.05, z 0.03, rp 0.01 per odom step); name = base + "__" + key + "_" + value.
+_PFO = {**SCENARIOS["track_pf_mesh"]["params"], "pf_model": "mushr", "mushr_base_height_m": 0.42}
+SCENARIOS["odom_pf"] = {**SCENARIOS["track"], "params": _PFO}
+SCENARIOS["odom_gps"] = {"params": {**_PFO, "init_from_tf": False, "wait_for_aruco_hunt": False,
+                                    "global_init_on_start": True, "num_particles": 1024},
+                         "start": [], "before_cloud": {}}
+NOISE_SWEEP = {"xy_fix_noise": (0.0075, 0.015, 0.06, 0.12), "theta_fix_noise": (0.0125, 0.025, 0.1, 0.2),
+               "z_fix_noise": (0.0075, 0.015, 0.06, 0.12), "rp_fix_noise": (0.0025, 0.005, 0.02, 0.04),
+               "twist_v_noise": (0.09, 0.5), "twist_w_noise": (0.008, 0.2)}
+for _b in ("odom_pf", "odom_gps"):
+    for _p, _vals in NOISE_SWEEP.items():
+        for _x in _vals:
+            SCENARIOS[f"{_b}__{_p}_{_x:g}"] = {**SCENARIOS[_b], "params": {**SCENARIOS[_b]["params"], f"mushr_{_p}": _x}}

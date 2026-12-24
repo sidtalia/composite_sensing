@@ -19,11 +19,13 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_listener.h>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 #include "composite_sensing/constant_twist_mesh_pf_backend.hpp"
 #include "composite_sensing/mesh_localizer_backend.hpp"
 #include "composite_sensing/micp_l_backend.hpp"
 #include "composite_sensing/particle_filter_backend.hpp"
+#include "composite_sensing/odom_steps.hpp"
 
 namespace composite_sensing
 {
@@ -146,6 +148,9 @@ private:
   std::chrono::steady_clock::time_point seed_wait_start_{};
   bool have_last_odom_{false};
   tf2::Transform last_odom_base_{};
+  int64_t last_odom_ns_{0};
+  OdomStampQueue odom_stamps_;  // odom<-base stamps seen on /tf (for the per-odom-step motion model)
+  rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr odom_stamp_sub_;
   bool waiting_for_hunt_{false};
   bool saw_hunt_{false};
   bool ready_to_seed_{false};

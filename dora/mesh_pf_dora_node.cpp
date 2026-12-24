@@ -43,6 +43,7 @@
 #include <tf2/buffer_core.hpp>
 #include <tf2/exceptions.hpp>
 
+#include "composite_sensing/odom_steps.hpp"
 #include "composite_sensing/constant_twist_mesh_pf_backend.hpp"
 #include "composite_sensing/mushr_pf_general_backend.hpp"
 #include "composite_sensing/mushr_pf_params.hpp"
@@ -381,6 +382,7 @@ public:
         tf_buffer_->setTransform(
           pose7_to_ts(b["pose"].nd(), odom_frame_, base_frame_, ns), "dora", false);
       }
+      odom_stamps_.push(ns);
       latest_odom_ns_ = std::max(latest_odom_ns_, ns);
       have_odom_ = true;
       bump_now(ns);
@@ -932,8 +934,24 @@ private:
       out.translation = {p.x(), p.y(), p.z()};
       out.rotation_xyzw = {q.x(), q.y(), q.z(), q.w()};
       out.valid = true;
+      // Every odom message between the two scans (exact samples, no interpolation), for the per-step motion model.
+      out.steps = odom_steps(
+        odom_stamps_, last_odom_ns_, last_odom_base_, stamp, T_curr,
+        [this](int64_t ns, tf2::Transform & T) {
+          TransformStamped ts;
+          try {
+            ts = tf_buffer_->lookupTransform(odom_frame_, base_frame_, tp(ns));
+          } catch (const tf2::TransformException &) {
+            return false;
+          }
+          apply_debug_odom_drift(&ts);
+          T = stamped_to_tf(ts);
+          return true;
+        });
     }
+    odom_stamps_.prune(stamp);
     last_odom_base_ = T_curr;
+    last_odom_ns_ = stamp;
     have_last_odom_ = true;
     return out;
   }
@@ -1186,6 +1204,8 @@ private:
   Clock::time_point seed_wait_start_{};
   bool have_last_odom_{false};
   tf2::Transform last_odom_base_{};
+  int64_t last_odom_ns_{0};
+  OdomStampQueue odom_stamps_;
   bool waiting_for_hunt_{false};
   bool saw_hunt_{false};
   bool ready_to_seed_{false};
