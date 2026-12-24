@@ -237,3 +237,11 @@ for _b in ("odom_pf", "odom_gps"):
     for _p, _vals in NOISE_SWEEP.items():
         for _x in _vals:
             SCENARIOS[f"{_b}__{_p}_{_x:g}"] = {**SCENARIOS[_b], "params": {**SCENARIOS[_b]["params"], f"mushr_{_p}": _x}}
+# Stage 2: joint grid over theta / rp / z fixed noise (xy 0.03); name odom_{pf,gps}__j_t<theta>_rp<rp>_z<z>.
+for _b in ("odom_pf", "odom_gps"):
+    for _t in (0.003, 0.006, 0.0125):
+        for _rp in (0.0025, 0.005):
+            for _z in (0.0075, 0.015):
+                SCENARIOS[f"{_b}__j_t{_t:g}_rp{_rp:g}_z{_z:g}"] = {
+                    **SCENARIOS[_b], "params": {**SCENARIOS[_b]["params"], "mushr_theta_fix_noise": _t,
+                                                "mushr_rp_fix_noise": _rp, "mushr_z_fix_noise": _z}}
