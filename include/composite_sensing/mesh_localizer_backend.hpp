@@ -32,7 +32,7 @@ struct MushrPfParams
   double range_res_m{0.05};     // range bin (mushr: the occupancy map resolution)
   double squash{0.2};           // INV_SQUASH_FACTOR: weight = prod(p)^squash
   /** > 0: exponent = squash * squash_ref_beams / beams (mushr_pf: ~60 rays), so sharpness does not grow with beams. */
-  double squash_ref_beams{0.0};
+  double squash_ref_beams{60.0};  // default "ref60"; 0 = literal mushr (squash applied to the full beam product)
   /** Beam selection: "angular" (evenly spaced in azimuth x elevation; mushr: every k-th valid ray) or "random". */
   std::string beam_select{"angular"};
   /** Global init: drivable cells (down-cast hits on up-facing faces in init_bb) x headings, as mushr's free cells. */
@@ -43,7 +43,7 @@ struct MushrPfParams
   /** Kidnapped detection + regional global localization (in mushr_pf it only runs after a global localization). */
   bool kidnap_detect{false};
   /** Threshold on the moving mean of log(mean squashed weight) / (squash * beams): mushr's 1e-20 at 60 rays, 0.2. */
-  double kidnap_log_conf_per_beam{-3.8376};
+  double kidnap_log_conf_per_beam{-5.5};  // calibrated for ref60 on bag 0830 (literal mushr 1e-20: -3.8376)
   int conf_history{10};
   int regions{25};
   int regional_rounds{5};

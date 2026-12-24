@@ -156,7 +156,9 @@ def record(path, stamps, results):
 SCENARIOS["tf_vk"] = {**SCENARIOS["tf"], "params": {**SCENARIOS["tf"]["params"], "raycast_backend": "auto"}}
 # A/B: mesh PF vs mushr PF general (pf_model), live PF size (1024 x 1024, Vulkan). Hound: wheelbase 0.552 m,
 # base_link 0.42 m above the ground (dbxle_2_0.xml). mushr60: mushr_pf's ray count (~60).
-HOUND_MUSHR = {"pf_model": "mushr", "mushr_car_length": 0.552, "mushr_base_height_m": 0.42}
+# mushr_squash_ref_beams 0 pins these scenarios to the literal squash they were run with (the default is now 60).
+HOUND_MUSHR = {"pf_model": "mushr", "mushr_car_length": 0.552, "mushr_base_height_m": 0.42,
+               "mushr_squash_ref_beams": 0.0}
 SCENARIOS["track_pf_mesh"] = {**SCENARIOS["track"], "params": {**SCENARIOS["track"]["params"],
                                                                 "tracking_backend": "pf", **LIVE}}
 SCENARIOS["track_pf_mushr"] = {**SCENARIOS["track_pf_mesh"], "params": {**SCENARIOS["track_pf_mesh"]["params"],
