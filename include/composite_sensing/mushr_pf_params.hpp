@@ -25,6 +25,11 @@ void read_mushr_pf_params(std::string & pf_model, MushrPfParams & m, D d, I i, S
   m.theta_fix_noise = d("mushr_theta_fix_noise", m.theta_fix_noise);
   m.z_fix_noise = d("mushr_z_fix_noise", m.z_fix_noise);
   m.rp_fix_noise = d("mushr_rp_fix_noise", m.rp_fix_noise);
+  m.anneal_tau_s = d("mushr_anneal_tau_s", m.anneal_tau_s);
+  m.init_xy_fix_noise = d("mushr_init_xy_fix_noise", m.init_xy_fix_noise);
+  m.init_theta_fix_noise = d("mushr_init_theta_fix_noise", m.init_theta_fix_noise);
+  m.init_z_fix_noise = d("mushr_init_z_fix_noise", m.init_z_fix_noise);
+  m.init_rp_fix_noise = d("mushr_init_rp_fix_noise", m.init_rp_fix_noise);
   m.z_hit = d("mushr_z_hit", m.z_hit);
   m.z_short = d("mushr_z_short", m.z_short);
   m.z_max = d("mushr_z_max", m.z_max);

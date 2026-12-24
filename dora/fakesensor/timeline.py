@@ -245,3 +245,12 @@ for _b in ("odom_pf", "odom_gps"):
                 SCENARIOS[f"{_b}__j_t{_t:g}_rp{_rp:g}_z{_z:g}"] = {
                     **SCENARIOS[_b], "params": {**SCENARIOS[_b]["params"], "mushr_theta_fix_noise": _t,
                                                 "mushr_rp_fix_noise": _rp, "mushr_z_fix_noise": _z}}
+# Stage 3: annealing. Fixed noise starts at the init set (xy 0.03, theta 0.05, z 0.03, rp 0.01) after every
+# (re)initialisation and decays to the tracking set with tau; a<tau> = anneal tau s, a0 = off. xy 0.03 throughout.
+for _b in ("odom_pf", "odom_gps"):
+    for _t in (0.003, 0.006):
+        for _tau in (0, 1, 3):
+            SCENARIOS[f"{_b}__k_t{_t:g}_a{_tau}"] = {
+                **SCENARIOS[_b], "params": {**SCENARIOS[_b]["params"], "mushr_theta_fix_noise": _t,
+                                            "mushr_rp_fix_noise": 0.0025, "mushr_z_fix_noise": 0.0075,
+                                            "mushr_anneal_tau_s": float(_tau)}}

@@ -28,6 +28,16 @@ struct MushrPfParams
   double theta_fix_noise{0.05}; // rad about map z, per odom step (mushr KM_THETA_FIX_NOISE: 0.1)
   double z_fix_noise{0.03};     // 6-DoF extension (mushr is 2-D): m, per odom step
   double rp_fix_noise{0.01};    // 6-DoF extension: roll/pitch rad, per odom step
+  /**
+   * Annealing: after every (re)initialisation (seed, global init, regional search) the fixed noises start at the
+   * init_* values and decay geometrically to the values above: sigma(t) = trk * (init / trk)^exp(-t / tau).
+   * anneal_tau_s 0 = off (the values above from the start).
+   */
+  double anneal_tau_s{0.0};
+  double init_xy_fix_noise{0.03};
+  double init_theta_fix_noise{0.05};
+  double init_z_fix_noise{0.03};
+  double init_rp_fix_noise{0.01};
   double z_hit{0.80};
   double z_short{0.1};
   double z_max{0.05};

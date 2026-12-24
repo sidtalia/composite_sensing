@@ -1,5 +1,6 @@
 #include "composite_sensing/mushr_pf_general_backend.hpp"
 
+#include <thread>
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
 
@@ -215,6 +216,7 @@ void MushrPfGeneralBackend::global_init()
   }
   place_on_cells(permissible_, static_cast<size_t>(std::max(1, cfg_.num_particles)));
   initialized_ = true;
+  anneal_t_s_ = 0.0;
   tracking_ = false;
   region_ = -1;
   conf_update_ = cfg_.mushr.kidnap_detect;
@@ -245,6 +247,7 @@ void MushrPfGeneralBackend::seed_from_pose(
     p.logw = 0.0;
   }
   initialized_ = true;
+  anneal_t_s_ = 0.0;
   tracking_ = true;
   region_ = -1;
   conf_update_ = cfg_.mushr.kidnap_detect;
@@ -262,7 +265,22 @@ void MushrPfGeneralBackend::reset()
   last_stamp_ns_ = 0;
 }
 
-void MushrPfGeneralBackend::motion_update(double dt, const OdomDelta & odom, std::vector<Particle> & ps)
+MushrPfGeneralBackend::FixNoise MushrPfGeneralBackend::fix_noise() const
+{
+  const auto & m = cfg_.mushr;
+  if (m.anneal_tau_s <= 0.0) {
+    return {m.xy_fix_noise, m.theta_fix_noise, m.z_fix_noise, m.rp_fix_noise};
+  }
+  const double a = std::exp(-anneal_t_s_ / m.anneal_tau_s);  // 1 at (re)init -> 0
+  auto mix = [a](double init, double trk) {
+      return (init > 0.0 && trk > 0.0) ? trk * std::pow(init / trk, a) : trk + (init - trk) * a;
+    };
+  return {mix(m.init_xy_fix_noise, m.xy_fix_noise), mix(m.init_theta_fix_noise, m.theta_fix_noise),
+    mix(m.init_z_fix_noise, m.z_fix_noise), mix(m.init_rp_fix_noise, m.rp_fix_noise)};
+}
+
+void MushrPfGeneralBackend::motion_update(
+  double dt, const OdomDelta & odom, const FixNoise & fn, std::vector<Particle> & ps)
 {
   // mushr KinematicMotionModel.apply_motion_model() once per odom message, with the car model replaced by the odom
   // step: body twist + white noise (6-DoF), then fixed x/y/z (map frame), yaw about map z, roll/pitch (body).
@@ -296,27 +314,55 @@ void MushrPfGeneralBackend::motion_update(double dt, const OdomDelta & odom, std
     steps.assign(static_cast<size_t>(k), s);
   }
 
-  std::normal_distribution<double> n01(0.0, 1.0);
-  const double sv = cfg_.mushr.twist_v_noise;
-  const double sw = cfg_.mushr.twist_w_noise;
+  // Twist per step once, then the particles in kChunks fixed chunks, each with its own RNG stream.
+  struct Tw {double h; Eigen::Vector3d v, w;};
+  std::vector<Tw> tw;
+  tw.reserve(steps.size());
   for (const auto & st : steps) {
     const double h = std::max(st.dt, 1e-6);
-    const Eigen::Vector3d dp(st.translation[0], st.translation[1], st.translation[2]);
     const Eigen::Quaterniond dq = q_xyzw(st.rotation_xyzw[0], st.rotation_xyzw[1], st.rotation_xyzw[2], st.rotation_xyzw[3]);
     const Eigen::AngleAxisd aa(dq);
-    const Eigen::Vector3d w = aa.axis() * aa.angle() / h;   // body twist of this step
-    const Eigen::Vector3d v = dp / h;
-    for (auto & p : ps) {
-      const Eigen::Vector3d vn = v + sv * Eigen::Vector3d(n01(rng_), n01(rng_), n01(rng_));
-      const Eigen::Vector3d wn = w + sw * Eigen::Vector3d(n01(rng_), n01(rng_), n01(rng_));
-      p.p += p.q * (vn * h);
-      p.q = p.q * rotvec_to_quat(wn * h);
-      p.p.x() += cfg_.mushr.xy_fix_noise * n01(rng_);
-      p.p.y() += cfg_.mushr.xy_fix_noise * n01(rng_);
-      p.p.z() += cfg_.mushr.z_fix_noise * n01(rng_);
-      const Eigen::Vector3d rp(cfg_.mushr.rp_fix_noise * n01(rng_), cfg_.mushr.rp_fix_noise * n01(rng_), 0.0);
-      p.q = (rot_z(cfg_.mushr.theta_fix_noise * n01(rng_)) * p.q * rotvec_to_quat(rp)).normalized();
-    }
+    tw.push_back({h, Eigen::Vector3d(st.translation[0], st.translation[1], st.translation[2]) / h,
+        aa.axis() * aa.angle() / h});
+  }
+  constexpr size_t kChunks = 64;
+  std::array<uint64_t, kChunks> seeds{};
+  for (auto & sd : seeds) {
+    sd = (static_cast<uint64_t>(rng_()) << 32) ^ static_cast<uint64_t>(rng_());
+  }
+  const double sv = cfg_.mushr.twist_v_noise;
+  const double sw = cfg_.mushr.twist_w_noise;
+  auto run_chunk = [&](size_t c) {
+      std::mt19937_64 rng(seeds[c]);
+      std::normal_distribution<double> n01(0.0, 1.0);
+      const size_t a = ps.size() * c / kChunks, b = ps.size() * (c + 1) / kChunks;
+      for (size_t i = a; i < b; ++i) {
+        auto & p = ps[i];
+        for (const auto & t : tw) {
+          const Eigen::Vector3d vn = t.v + sv * Eigen::Vector3d(n01(rng), n01(rng), n01(rng));
+          const Eigen::Vector3d wn = t.w + sw * Eigen::Vector3d(n01(rng), n01(rng), n01(rng));
+          p.p += p.q * (vn * t.h);
+          p.q = p.q * rotvec_to_quat(wn * t.h);
+          p.p.x() += fn.xy * n01(rng);
+          p.p.y() += fn.xy * n01(rng);
+          p.p.z() += fn.z * n01(rng);
+          const Eigen::Vector3d rp(fn.rp * n01(rng), fn.rp * n01(rng), 0.0);
+          p.q = (rot_z(fn.theta * n01(rng)) * p.q * rotvec_to_quat(rp)).normalized();
+        }
+      }
+    };
+  const size_t nt = std::min<size_t>(kChunks, std::max(1u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> th;
+  th.reserve(nt);
+  for (size_t t = 0; t < nt; ++t) {
+    th.emplace_back([&, t] {
+        for (size_t c = t; c < kChunks; c += nt) {
+          run_chunk(c);
+        }
+      });
+  }
+  for (auto & x : th) {
+    x.join();
   }
 }
 
@@ -591,6 +637,7 @@ void MushrPfGeneralBackend::start_regional()
   region_round_ = 0;
   conf_update_ = false;  // sensor_model.reset_confidence()
   conf_hist_.clear();
+  anneal_t_s_ = 0.0;
   tracking_ = false;
   place_on_cells(regions_[0], static_cast<size_t>(std::max(1, cfg_.num_particles)));
   std::fprintf(stderr, "[mesh_pf] mushr PF: regional global localization start (%zu regions)\n", R);
@@ -626,6 +673,7 @@ void MushrPfGeneralBackend::regional_step()
     p.weight = 1.0 / static_cast<double>(particles_.size());
   }
   region_ = -1;
+  anneal_t_s_ = 0.0;  // the survivors start a fresh acquisition
   conf_update_ = cfg_.mushr.kidnap_detect;
   conf_hist_.clear();
   std::fprintf(stderr, "[mesh_pf] mushr PF: regional global localization done (%zu particles)\n", particles_.size());
@@ -644,11 +692,13 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   }
   last_stamp_ns_ = cloud.timestamp_ns;
 
-  motion_update(dt, odom, particles_);
+  const FixNoise fn = fix_noise();
+  anneal_t_s_ += dt;
+  motion_update(dt, odom, fn, particles_);
   if (region_ >= 0 && !candidates_.empty()) {
     // Survivors of earlier regions move with the robot while the search goes on (mushr keeps them frozen; fine for
     // a parked car, stale for a moving one).
-    motion_update(dt, odom, candidates_);
+    motion_update(dt, odom, fn, candidates_);
   }
   sensor_update(cloud);
   if (last_beams_ == 0) {

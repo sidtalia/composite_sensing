@@ -23,7 +23,9 @@ namespace composite_sensing
  *  - motion: one step per odom message between the two scans (mushr runs its motion model on every VESC message).
  *    The car model is gone: each step's 6-DoF body twist (v = dp/dt, w = log(dq)/dt) gets white noise
  *    (twist_v_noise m/s, twist_w_noise rad/s per axis), then mushr's fixed x/y (map) and yaw (map z) noise;
- *    z and roll/pitch fixed noise are the 6-DoF extension.
+ *    z and roll/pitch fixed noise are the 6-DoF extension. After every (re)initialisation the fixed noises decay
+ *    from init_* to the tracking values (anneal_tau_s). The particles move in parallel, in fixed chunks with one
+ *    RNG stream each (seeded from the filter's RNG), so results do not depend on the thread count.
  *  - beams: valid returns only (0.01 m < r < max range), evenly spaced in angle (azimuth x elevation cells).
  *  - per-ray model: the precomputed p(r | d) table (z_hit Gaussian, z_short, z_max, z_rand; columns normalised),
  *    in range bins of mushr_range_res_m. A miss is a max-range expected return (range_libc semantics).
@@ -78,7 +80,10 @@ private:
   void build_table();
   void compute_permissible();
   void place_on_cells(const std::vector<Cell> & cells, size_t n);
-  void motion_update(double dt, const OdomDelta & odom, std::vector<Particle> & ps);
+  struct FixNoise {double xy, theta, z, rp;};
+  /** The fixed noises at anneal_t_s_ after the last (re)initialisation (annealed from init_* to the tracking values). */
+  FixNoise fix_noise() const;
+  void motion_update(double dt, const OdomDelta & odom, const FixNoise & fn, std::vector<Particle> & ps);
   size_t select_beams(const LidarFrame & cloud);
   void sensor_update(const LidarFrame & cloud);
   void resample();
@@ -102,6 +107,7 @@ private:
 
   bool initialized_{false};
   bool tracking_{false};
+  double anneal_t_s_{0.0};  // time since the last (re)initialisation, for the noise annealing
   int64_t last_stamp_ns_{0};
   double last_log_conf_{0.0};
   double last_log_conf_per_beam_{0.0};
