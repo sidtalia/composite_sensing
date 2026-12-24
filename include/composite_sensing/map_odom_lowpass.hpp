@@ -12,8 +12,10 @@ namespace composite_sensing
 /**
  * First-order low-pass on the published map<-odom (prior<-odom) transform. The localizer does not see it: it only
  * smooths what the node publishes, because map<-odom (the odom drift) can only change slowly.
- * Per output: a = 1 - exp(-dt / tau); translation moves a of the way to the new value, rotation slerps by a.
- * tau <= 0: off (pass-through). reset(): the next value is taken as is (after a seed or a relocalisation).
+ * Per output: D = F^-1 * raw, expressed at the robot (Db = B^-1 * D * B, B = odom<-base), scaled by
+ * a = 1 - exp(-dt / tau) (rotation slerp, translation * a): F <- F * B * Db^a * B^-1. (Scaling in SE(3) commutes
+ * with the change of frame, so this equals filtering about the odom origin to first order; checked on bag 0830.)
+ * a = 1 gives raw. tau <= 0: off (pass-through). reset(): the next value is taken as is (seed, relocalisation).
  */
 class MapOdomLowpass
 {
@@ -22,7 +24,7 @@ public:
   double tau() const {return tau_s_;}
   void reset() {have_ = false;}
 
-  tf2::Transform update(const tf2::Transform & raw, int64_t stamp_ns)
+  tf2::Transform update(const tf2::Transform & raw, const tf2::Transform & odom_base, int64_t stamp_ns)
   {
     if (tau_s_ <= 0.0 || !have_ || stamp_ns <= last_ns_) {
       if (!have_ || tau_s_ <= 0.0) {
@@ -35,13 +37,15 @@ public:
     const double dt = static_cast<double>(stamp_ns - last_ns_) * 1e-9;
     last_ns_ = stamp_ns;
     const double a = 1.0 - std::exp(-dt / tau_s_);
-    const tf2::Vector3 p = f_.getOrigin() + (raw.getOrigin() - f_.getOrigin()) * a;
-    tf2::Quaternion qr = raw.getRotation();
-    const tf2::Quaternion qf = f_.getRotation();
-    if (qf.dot(qr) < 0.0) {
-      qr = tf2::Quaternion(-qr.x(), -qr.y(), -qr.z(), -qr.w());
+    const tf2::Transform Db = odom_base.inverse() * (f_.inverse() * raw) * odom_base;
+    const tf2::Quaternion I(0, 0, 0, 1);
+    tf2::Quaternion q = Db.getRotation();
+    if (q.w() < 0.0) {
+      q = tf2::Quaternion(-q.x(), -q.y(), -q.z(), -q.w());
     }
-    f_ = tf2::Transform(qf.slerp(qr, a).normalized(), p);
+    const tf2::Transform Dba(I.slerp(q, a).normalized(), Db.getOrigin() * a);
+    f_ = f_ * odom_base * Dba * odom_base.inverse();
+    f_.setRotation(f_.getRotation().normalized());
     return f_;
   }
 

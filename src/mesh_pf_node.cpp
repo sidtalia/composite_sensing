@@ -948,7 +948,7 @@ void MeshPfNode::publish_map_odom(const PoseMap & pose, const rclcpp::Time & sta
     tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w),
     tf2::Vector3(t.translation.x, t.translation.y, t.translation.z));
   const tf2::Transform T_map_odom =
-    map_odom_lp_.update(T_map_base * T_odom_base.inverse(), stamp.nanoseconds());
+    map_odom_lp_.update(T_map_base * T_odom_base.inverse(), T_odom_base, stamp.nanoseconds());
 
   geometry_msgs::msg::TransformStamped out;
   out.header.stamp = rclcpp::Time(0, 0, get_clock()->get_clock_type());

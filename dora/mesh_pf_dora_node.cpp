@@ -1117,7 +1117,7 @@ private:
     const tf2::Transform T_odom_base(
       tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w),
       tf2::Vector3(t.translation.x, t.translation.y, t.translation.z));
-    const tf2::Transform T_map_odom = map_odom_lp_.update(T_map_base * T_odom_base.inverse(), stamp);
+    const tf2::Transform T_map_odom = map_odom_lp_.update(T_map_base * T_odom_base.inverse(), T_odom_base, stamp);
 
     TransformStamped out;
     set_stamp(out, 0);
