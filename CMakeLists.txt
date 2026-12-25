@@ -292,6 +292,19 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
       COMMENT "SPIR-V: mesh_rayquery.comp"
       VERBATIM
     )
+    set(MESH_PF_WEIGHTS_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mesh_pf_weights.spv.h")
+    add_custom_command(
+      OUTPUT "${MESH_PF_WEIGHTS_SPV_HEADER}"
+      COMMAND ${GLSLANG_VALIDATOR} -V
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_pf_weights.comp"
+        --target-env vulkan1.2
+        --vn kMeshPfWeightsSpv
+        -o "${MESH_PF_WEIGHTS_SPV_HEADER}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_pf_weights.comp"
+      COMMENT "SPIR-V: mesh_pf_weights.comp"
+      VERBATIM
+    )
+    list(APPEND MESH_PF_SPV_HEADER "${MESH_PF_WEIGHTS_SPV_HEADER}")
     list(APPEND MESH_PF_VULKAN_SRCS src/vulkan_mesh_raycaster.cpp)
     set_source_files_properties(
       src/vulkan_mesh_raycaster.cpp
@@ -349,7 +362,7 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
   endif()
   target_compile_features(mesh_pf_node PUBLIC cxx_std_17)
   if(HAVE_VULKAN_RT)
-    add_custom_target(mesh_pf_rayquery_spv DEPENDS "${MESH_PF_SPV_HEADER}")
+    add_custom_target(mesh_pf_rayquery_spv DEPENDS ${MESH_PF_SPV_HEADER})
     add_dependencies(mesh_pf_node mesh_pf_rayquery_spv)
   endif()
 

@@ -284,6 +284,13 @@ for _sh in (1, 2, 4, 16):
     for _b, _d in (("odom_pf", "def_pf"), ("odom_gps", "def_gps")):
         SCENARIOS[f"{_b}__sh{_sh}"] = {**SCENARIOS[_d], "params": {**SCENARIOS[_d]["params"], "mushr_sigma_hit_px": float(_sh)}}
 # Stage 5: beam count on the defaults (squash_ref_beams 60 keeps the total sharpness): odom_{pf,gps}__nb<beams>.
-for _nb in (64, 128, 256, 512):
+for _nb in (64, 128, 256, 512, 1024, 2048, 4096):  # 1024 = default, named so a prefix sweep includes it
     for _b, _d in (("odom_pf", "def_pf"), ("odom_gps", "def_gps")):
         SCENARIOS[f"{_b}__nb{_nb}"] = {**SCENARIOS[_d], "params": {**SCENARIOS[_d]["params"], "beam_samples": _nb}}
+# Fused GPU sensor update (one pass, particles x beams): fz_check also runs the CPU path and prints the difference;
+# fz_cpu<nb> / fz_gpu<nb> = timing at each beam count with the old CPU path vs the fused pass.
+SCENARIOS["fz_check"] = {**SCENARIOS["def_pf"], "params": {**_PFD, "mushr_gpu_fused_check": True}}
+for _nb in (64, 256, 1024, 2048, 4096):
+    for _n, _on in (("cpu", False), ("gpu", True)):
+        SCENARIOS[f"fz_{_n}{_nb}"] = {**SCENARIOS["def_pf"],
+                                      "params": {**_PFD, "beam_samples": _nb, "mushr_gpu_fused": _on}}

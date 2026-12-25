@@ -52,6 +52,8 @@ void read_mushr_pf_params(std::string & pf_model, MushrPfParams & m, D d, I i, S
   m.regions = i("mushr_regions", m.regions);
   m.regional_rounds = i("mushr_regional_rounds", m.regional_rounds);
   m.global_regional = b("mushr_global_regional", m.global_regional);
+  m.gpu_fused = b("mushr_gpu_fused", m.gpu_fused);
+  m.gpu_fused_check = b("mushr_gpu_fused_check", m.gpu_fused_check);
 }
 
 }  // namespace composite_sensing

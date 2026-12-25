@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Fused PF sensor update: one workgroup per particle, threads stride over that particle's beams.
+// out[i] = sum_s table[r_bin_s * bins + d(i, s)]. Particle and beam counts come from push constants.
+
+layout(local_size_x = 256) in;
+
+struct Pose {
+  vec4 r0;  // R row 0 | o.x
+  vec4 r1;  // R row 1 | o.y
+  vec4 r2;  // R row 2 | o.z
+};
+
+struct Beam {
+  vec3 dir;  // base frame
+  uint r_bin;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, std430) readonly buffer PoseBuf { Pose poses[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BeamBuf { Beam beams[]; };
+layout(set = 0, binding = 3, std430) readonly buffer TableBuf { float table[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { float logw[]; };
+
+layout(push_constant) uniform PC {
+  uint n_particles;
+  uint n_beams;
+  uint bins;
+  int max_px;
+  float inv_res;
+  float tmax;
+} pc;
+
+shared float partial[256];
+
+void main()
+{
+  const uint i = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+  const uint lid = gl_LocalInvocationID.x;
+  if (i >= pc.n_particles) {
+    return;  // uniform across the workgroup
+  }
+  const Pose P = poses[i];
+  const vec3 o = vec3(P.r0.w, P.r1.w, P.r2.w);
+
+  float acc = 0.0;
+  for (uint s = lid; s < pc.n_beams; s += gl_WorkGroupSize.x) {
+    const Beam b = beams[s];
+    const vec3 d = vec3(dot(P.r0.xyz, b.dir), dot(P.r1.xyz, b.dir), dot(P.r2.xyz, b.dir));
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFFu, o, 0.0, d, pc.tmax);
+    while (rayQueryProceedEXT(rq)) {
+    }
+    int bin = pc.max_px;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+      bin = clamp(int(rayQueryGetIntersectionTEXT(rq, true) * pc.inv_res), 0, pc.max_px);
+    }
+    acc += table[b.r_bin * pc.bins + uint(bin)];
+  }
+
+  partial[lid] = acc;
+  barrier();
+  for (uint w = gl_WorkGroupSize.x / 2u; w > 0u; w >>= 1u) {
+    if (lid < w) {
+      partial[lid] += partial[lid + w];
+    }
+    barrier();
+  }
+  if (lid == 0u) {
+    logw[i] = partial[0];
+  }
+}

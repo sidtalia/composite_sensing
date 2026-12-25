@@ -100,6 +100,11 @@ private:
   std::vector<Eigen::Vector3f> beam_dir_base_;
   std::vector<int> beam_r_bin_;
   std::vector<double> log_table_;  // [r_bin * bins_ + d_bin] = log p(r | d)
+  std::vector<float> log_table_f_;  // same, for the GPU pass
+  uint64_t table_id_{0};  // bumped by build_table
+  std::vector<PfPose> pf_poses_;
+  std::vector<PfBeam> pf_beams_;
+  std::vector<float> pf_out_;
   int bins_{0};
   int max_px_{0};
   std::vector<Cell> permissible_;

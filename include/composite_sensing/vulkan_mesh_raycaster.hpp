@@ -24,6 +24,9 @@ public:
   void batchIntersect(const Ray * rays, Hit * hits, size_t n) override;
   /** GPU closest hit; normal from the hit primitive's vertices on the host. */
   void batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n) override;
+  bool hasParticleLogWeights() const override { return true; }
+  /** One dispatch: n_particles workgroups, threads over beams, shared-memory sum per particle. */
+  void particleLogWeights(const PfWeightJob & job, float * out) override;
 
 private:
   VulkanMeshRaycaster() = default;

@@ -66,6 +66,10 @@ struct MushrPfParams
   int regional_rounds{5};
   /** Global init runs the regional search (mushr global_localization()) instead of one spread over init_bb. */
   bool global_regional{false};
+  /** Sensor update as one GPU pass (ray cast + table + per-particle sum) when the raycaster supports it. */
+  bool gpu_fused{true};
+  /** Debug: also run the CPU path each scan and print the log-weight difference (slow). */
+  bool gpu_fused_check{false};
 };
 
 /** Pose of base_link in map (FLU / ROS REP-103). rotation = xyzw. */

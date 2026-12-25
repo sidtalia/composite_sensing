@@ -11,6 +11,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include "mesh_pf_weights.spv.h"
 #include "mesh_rayquery.spv.h"
 
 namespace composite_sensing
@@ -114,6 +115,22 @@ struct VulkanMeshRaycaster::Impl
   size_t ray_capacity{0};
   uint32_t scratch_align{256};
 
+  // Fused PF weighting (mesh_pf_weights.comp): buffers grow with particle / beam / table size.
+  GpuBuffer pf_poses;
+  GpuBuffer pf_beams;
+  GpuBuffer pf_table;
+  GpuBuffer pf_out;
+  VkDescriptorSetLayout pf_dset_layout{VK_NULL_HANDLE};
+  VkPipelineLayout pf_pipe_layout{VK_NULL_HANDLE};
+  VkPipeline pf_pipeline{VK_NULL_HANDLE};
+  VkDescriptorPool pf_dset_pool{VK_NULL_HANDLE};
+  VkDescriptorSet pf_dset{VK_NULL_HANDLE};
+  VkShaderModule pf_shader{VK_NULL_HANDLE};
+  size_t pf_particle_cap{0};
+  size_t pf_beam_cap{0};
+  size_t pf_table_cap{0};
+  uint64_t pf_table_id{~0ull};
+
   ~Impl()
   {
     if (device) {
@@ -121,6 +138,10 @@ struct VulkanMeshRaycaster::Impl
     }
     destroy_buffer(rays);
     destroy_buffer(hits);
+    destroy_buffer(pf_poses);
+    destroy_buffer(pf_beams);
+    destroy_buffer(pf_table);
+    destroy_buffer(pf_out);
     destroy_buffer(scratch);
     destroy_buffer(tlas_instances);
     destroy_buffer(vertex);
@@ -136,6 +157,21 @@ struct VulkanMeshRaycaster::Impl
     destroy_buffer(tlas_store);
     destroy_buffer(blas_store);
     if (device) {
+      if (pf_pipeline) {
+        vkDestroyPipeline(device, pf_pipeline, nullptr);
+      }
+      if (pf_pipe_layout) {
+        vkDestroyPipelineLayout(device, pf_pipe_layout, nullptr);
+      }
+      if (pf_dset_layout) {
+        vkDestroyDescriptorSetLayout(device, pf_dset_layout, nullptr);
+      }
+      if (pf_dset_pool) {
+        vkDestroyDescriptorPool(device, pf_dset_pool, nullptr);
+      }
+      if (pf_shader) {
+        vkDestroyShaderModule(device, pf_shader, nullptr);
+      }
       if (pipeline) {
         vkDestroyPipeline(device, pipeline, nullptr);
       }
@@ -340,6 +376,88 @@ struct VulkanMeshRaycaster::Impl
     ray_capacity = cap;
     update_descriptors();
   }
+
+  void update_pf_descriptors()
+  {
+    VkWriteDescriptorSetAccelerationStructureKHR as_info{
+      VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    as_info.accelerationStructureCount = 1;
+    as_info.pAccelerationStructures = &tlas;
+    VkWriteDescriptorSet w[5]{};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].pNext = &as_info;
+    w[0].dstSet = pf_dset;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    VkDescriptorBufferInfo info[4] = {
+      {pf_poses.buffer, 0, VK_WHOLE_SIZE},
+      {pf_beams.buffer, 0, VK_WHOLE_SIZE},
+      {pf_table.buffer, 0, VK_WHOLE_SIZE},
+      {pf_out.buffer, 0, VK_WHOLE_SIZE}};
+    for (uint32_t b = 1; b < 5; ++b) {
+      w[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w[b].dstSet = pf_dset;
+      w[b].dstBinding = b;
+      w[b].descriptorCount = 1;
+      w[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[b].pBufferInfo = &info[b - 1];
+    }
+    vkUpdateDescriptorSets(device, 5, w, 0, nullptr);
+  }
+
+  /** Grow (never shrink) the fused-PF buffers to the job's sizes; rebind if any moved. */
+  void ensure_pf_capacity(size_t n_particles, size_t n_beams, size_t table_floats)
+  {
+    const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    const VkMemoryPropertyFlags host =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const auto grow = [](size_t cap, size_t n) {
+      cap = std::max<size_t>(cap, 64);
+      while (cap < n) {
+        cap *= 2;
+      }
+      return cap;
+    };
+    bool moved = false;
+    if (n_particles > pf_particle_cap || !pf_poses.buffer) {
+      vkDeviceWaitIdle(device);
+      destroy_buffer(pf_poses);
+      destroy_buffer(pf_out);
+      pf_particle_cap = grow(pf_particle_cap, n_particles);
+      pf_poses = create_buffer(pf_particle_cap * sizeof(PfPose), ssbo, host, true);
+      pf_out = create_buffer(pf_particle_cap * sizeof(float), ssbo, host, true);
+      moved = true;
+    }
+    if (n_beams > pf_beam_cap || !pf_beams.buffer) {
+      vkDeviceWaitIdle(device);
+      destroy_buffer(pf_beams);
+      pf_beam_cap = grow(pf_beam_cap, n_beams);
+      pf_beams = create_buffer(pf_beam_cap * sizeof(PfBeam), ssbo, host, true);
+      moved = true;
+    }
+    if (table_floats > pf_table_cap || !pf_table.buffer) {
+      vkDeviceWaitIdle(device);
+      destroy_buffer(pf_table);
+      pf_table_cap = grow(pf_table_cap, table_floats);
+      pf_table = create_buffer(pf_table_cap * sizeof(float), ssbo, host, true);
+      pf_table_id = ~0ull;
+      moved = true;
+    }
+    if (moved) {
+      update_pf_descriptors();
+    }
+  }
+};
+
+struct PfPush
+{
+  uint32_t n_particles;
+  uint32_t n_beams;
+  uint32_t bins;
+  int32_t max_px;
+  float inv_res;
+  float tmax;
 };
 
 VulkanMeshRaycaster::~VulkanMeshRaycaster() = default;
@@ -724,6 +842,66 @@ void VulkanMeshRaycaster::init(const TriangleMesh & mesh)
 
   I.ensure_ray_capacity(131072);
 
+  // Fused PF weighting pipeline: TLAS, poses, beams, table, out.
+  {
+    VkShaderModuleCreateInfo pm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    pm.codeSize = sizeof(kMeshPfWeightsSpv);
+    pm.pCode = kMeshPfWeightsSpv;
+    check(vkCreateShaderModule(I.device, &pm, nullptr, &I.pf_shader), "vkCreateShaderModule(pf)");
+    VkDescriptorSetLayoutBinding pb[5]{};
+    for (uint32_t b = 0; b < 5; ++b) {
+      pb[b].binding = b;
+      pb[b].descriptorType = b == 0 ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                                    : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      pb[b].descriptorCount = 1;
+      pb[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo pdl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    pdl.bindingCount = 5;
+    pdl.pBindings = pb;
+    check(
+      vkCreateDescriptorSetLayout(I.device, &pdl, nullptr, &I.pf_dset_layout),
+      "vkCreateDescriptorSetLayout(pf)");
+    VkPushConstantRange ppc{};
+    ppc.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    ppc.size = sizeof(PfPush);
+    VkPipelineLayoutCreateInfo ppl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    ppl.setLayoutCount = 1;
+    ppl.pSetLayouts = &I.pf_dset_layout;
+    ppl.pushConstantRangeCount = 1;
+    ppl.pPushConstantRanges = &ppc;
+    check(
+      vkCreatePipelineLayout(I.device, &ppl, nullptr, &I.pf_pipe_layout),
+      "vkCreatePipelineLayout(pf)");
+    VkPipelineShaderStageCreateInfo pst{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    pst.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pst.module = I.pf_shader;
+    pst.pName = "main";
+    VkComputePipelineCreateInfo pcp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pcp.stage = pst;
+    pcp.layout = I.pf_pipe_layout;
+    check(
+      vkCreateComputePipelines(I.device, VK_NULL_HANDLE, 1, &pcp, nullptr, &I.pf_pipeline),
+      "vkCreateComputePipelines(pf)");
+    VkDescriptorPoolSize psz[2]{};
+    psz[0].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    psz[0].descriptorCount = 1;
+    psz[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    psz[1].descriptorCount = 4;
+    VkDescriptorPoolCreateInfo pdp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pdp.maxSets = 1;
+    pdp.poolSizeCount = 2;
+    pdp.pPoolSizes = psz;
+    check(
+      vkCreateDescriptorPool(I.device, &pdp, nullptr, &I.pf_dset_pool),
+      "vkCreateDescriptorPool(pf)");
+    VkDescriptorSetAllocateInfo pda{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    pda.descriptorPool = I.pf_dset_pool;
+    pda.descriptorSetCount = 1;
+    pda.pSetLayouts = &I.pf_dset_layout;
+    check(vkAllocateDescriptorSets(I.device, &pda, &I.pf_dset), "vkAllocateDescriptorSets(pf)");
+  }
+
   std::fprintf(
     stderr,
     "[mesh_pf] Vulkan RT ready: %s triangles=%zu\n",
@@ -787,6 +965,74 @@ void VulkanMeshRaycaster::batchIntersect(const Ray * rays, Hit * hits, size_t n)
   check(vkWaitForFences(I.device, 1, &I.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
 
   std::memcpy(hits, I.hits.mapped, n * sizeof(Hit));
+}
+
+void VulkanMeshRaycaster::particleLogWeights(const PfWeightJob & job, float * out)
+{
+  if (!impl_ || job.n_particles == 0) {
+    return;
+  }
+  Impl & I = *impl_;
+  const size_t table_floats = static_cast<size_t>(job.bins) * static_cast<size_t>(job.bins);
+  I.ensure_pf_capacity(job.n_particles, std::max<size_t>(job.n_beams, 1), table_floats);
+  std::memcpy(I.pf_poses.mapped, job.poses, job.n_particles * sizeof(PfPose));
+  if (job.n_beams > 0) {
+    std::memcpy(I.pf_beams.mapped, job.beams, job.n_beams * sizeof(PfBeam));
+  }
+  if (job.table_id != I.pf_table_id) {
+    std::memcpy(I.pf_table.mapped, job.table, table_floats * sizeof(float));
+    I.pf_table_id = job.table_id;
+  }
+
+  check(vkResetFences(I.device, 1, &I.fence), "vkResetFences");
+  check(vkResetCommandBuffer(I.cmd, 0), "vkResetCommandBuffer");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(I.cmd, &bi), "vkBeginCommandBuffer");
+
+  VkMemoryBarrier host_to_shader{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  host_to_shader.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+  host_to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(
+    I.cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    0, 1, &host_to_shader, 0, nullptr, 0, nullptr);
+
+  vkCmdBindPipeline(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, I.pf_pipeline);
+  vkCmdBindDescriptorSets(
+    I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, I.pf_pipe_layout, 0, 1, &I.pf_dset, 0, nullptr);
+  PfPush pc{};
+  pc.n_particles = static_cast<uint32_t>(job.n_particles);
+  pc.n_beams = static_cast<uint32_t>(job.n_beams);
+  pc.bins = job.bins;
+  pc.max_px = job.max_px;
+  pc.inv_res = job.inv_res;
+  pc.tmax = job.tmax;
+  vkCmdPushConstants(
+    I.cmd, I.pf_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PfPush), &pc);
+  constexpr uint32_t kMaxGroups = 65535u;
+  const uint32_t groups = pc.n_particles;  // one workgroup per particle
+  const uint32_t gx = std::min(groups, kMaxGroups);
+  const uint32_t gy = (groups + gx - 1u) / gx;
+  if (gy > kMaxGroups) {
+    throw std::runtime_error("Vulkan RT: particle count exceeds dispatch limit");
+  }
+  vkCmdDispatch(I.cmd, gx, gy, 1);
+
+  VkMemoryBarrier shader_to_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  shader_to_host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  shader_to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  vkCmdPipelineBarrier(
+    I.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    0, 1, &shader_to_host, 0, nullptr, 0, nullptr);
+
+  check(vkEndCommandBuffer(I.cmd), "vkEndCommandBuffer");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &I.cmd;
+  check(vkQueueSubmit(I.queue, 1, &si, I.fence), "vkQueueSubmit");
+  check(vkWaitForFences(I.device, 1, &I.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+
+  std::memcpy(out, I.pf_out.mapped, job.n_particles * sizeof(float));
 }
 
 void VulkanMeshRaycaster::batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n)

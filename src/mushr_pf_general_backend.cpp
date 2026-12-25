@@ -101,6 +101,8 @@ void MushrPfGeneralBackend::build_table()
         std::log(std::max(col[static_cast<size_t>(r)] / sum, 1e-300));
     }
   }
+  log_table_f_.assign(log_table_.begin(), log_table_.end());
+  ++table_id_;
 }
 
 void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
@@ -475,46 +477,110 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
   }
   const size_t n_part = particles_.size();
   const size_t n_rays = n_part * n_samp;
-  if (rays_.size() < n_rays) {
-    rays_.resize(n_rays);
-    hits_.resize(n_rays);
-  }
   const Eigen::Vector3d t_bl(cfg_.t_base_lidar[0], cfg_.t_base_lidar[1], cfg_.t_base_lidar[2]);
   const float tmax = static_cast<float>(cfg_.max_ray_range_m);
-  size_t k = 0;
-  for (const auto & p : particles_) {
-    const Eigen::Matrix3f R = p.q.toRotationMatrix().cast<float>();
-    const Eigen::Vector3d o = p.q * t_bl + p.p;
-    for (size_t s = 0; s < n_samp; ++s, ++k) {
-      const Eigen::Vector3f d = R * beam_dir_base_[s];
-      Ray & ray = rays_[k];
-      ray.ox = static_cast<float>(o.x());
-      ray.oy = static_cast<float>(o.y());
-      ray.oz = static_cast<float>(o.z());
-      ray.tmin = 0.0f;
-      ray.dx = d.x();
-      ray.dy = d.y();
-      ray.dz = d.z();
-      ray.tmax = tmax;
-    }
-  }
-  const auto t_cast0 = Clock::now();
-  map_->batchIntersect(rays_.data(), hits_.data(), n_rays);
-  const auto t_cast1 = Clock::now();
-
-  // range_libc eval_sensor_model: weight = prod table[r][d] (overwrites), then np.power(weights, INV_SQUASH_FACTOR).
   const double inv_res = 1.0 / cfg_.mushr.range_res_m;
   std::vector<double> lw(n_part);
-  k = 0;
-  for (size_t i = 0; i < n_part; ++i) {
-    double acc = 0.0;
-    for (size_t s = 0; s < n_samp; ++s, ++k) {
-      const int d = hits_[k].hit
-        ? std::clamp(static_cast<int>(static_cast<double>(hits_[k].t) * inv_res), 0, max_px_)
-        : max_px_;
-      acc += log_table_[static_cast<size_t>(beam_r_bin_[s]) * static_cast<size_t>(bins_) + static_cast<size_t>(d)];
+
+  // CPU reference: build all rays, cast, then sum table lookups per particle.
+  const auto cpu_raw = [&](std::vector<double> & raw, Clock::time_point & t_cast0, Clock::time_point & t_cast1) {
+    if (rays_.size() < n_rays) {
+      rays_.resize(n_rays);
+      hits_.resize(n_rays);
     }
-    lw[i] = squash_eff_ * acc;
+    size_t k = 0;
+    for (const auto & p : particles_) {
+      const Eigen::Matrix3f R = p.q.toRotationMatrix().cast<float>();
+      const Eigen::Vector3d o = p.q * t_bl + p.p;
+      for (size_t s = 0; s < n_samp; ++s, ++k) {
+        const Eigen::Vector3f d = R * beam_dir_base_[s];
+        Ray & ray = rays_[k];
+        ray.ox = static_cast<float>(o.x());
+        ray.oy = static_cast<float>(o.y());
+        ray.oz = static_cast<float>(o.z());
+        ray.tmin = 0.0f;
+        ray.dx = d.x();
+        ray.dy = d.y();
+        ray.dz = d.z();
+        ray.tmax = tmax;
+      }
+    }
+    t_cast0 = Clock::now();
+    map_->batchIntersect(rays_.data(), hits_.data(), n_rays);
+    t_cast1 = Clock::now();
+    // range_libc eval_sensor_model: weight = prod table[r][d] (overwrites), then np.power(weights, INV_SQUASH_FACTOR).
+    raw.assign(n_part, 0.0);
+    k = 0;
+    for (size_t i = 0; i < n_part; ++i) {
+      double acc = 0.0;
+      for (size_t s = 0; s < n_samp; ++s, ++k) {
+        const int d = hits_[k].hit
+          ? std::clamp(static_cast<int>(static_cast<double>(hits_[k].t) * inv_res), 0, max_px_)
+          : max_px_;
+        acc += log_table_[static_cast<size_t>(beam_r_bin_[s]) * static_cast<size_t>(bins_) + static_cast<size_t>(d)];
+      }
+      raw[i] = acc;
+    }
+  };
+
+  Clock::time_point t_cast0, t_cast1;
+  std::vector<double> raw;
+  if (cfg_.mushr.gpu_fused && map_->hasParticleLogWeights()) {
+    // One GPU pass: n_part workgroups x beams. Upload poses + beams, get n_part sums back.
+    pf_poses_.resize(n_part);
+    for (size_t i = 0; i < n_part; ++i) {
+      const auto & p = particles_[i];
+      const Eigen::Matrix3f R = p.q.toRotationMatrix().cast<float>();
+      const Eigen::Vector3d o = p.q * t_bl + p.p;
+      float * r = pf_poses_[i].r;
+      for (int row = 0; row < 3; ++row) {
+        r[4 * row + 0] = R(row, 0);
+        r[4 * row + 1] = R(row, 1);
+        r[4 * row + 2] = R(row, 2);
+        r[4 * row + 3] = static_cast<float>(o[row]);
+      }
+    }
+    pf_beams_.resize(n_samp);
+    for (size_t s = 0; s < n_samp; ++s) {
+      pf_beams_[s] = {beam_dir_base_[s].x(), beam_dir_base_[s].y(), beam_dir_base_[s].z(),
+        static_cast<uint32_t>(beam_r_bin_[s])};
+    }
+    PfWeightJob job;
+    job.poses = pf_poses_.data();
+    job.n_particles = n_part;
+    job.beams = pf_beams_.data();
+    job.n_beams = n_samp;
+    job.table = log_table_f_.data();
+    job.bins = static_cast<uint32_t>(bins_);
+    job.table_id = table_id_;
+    job.max_px = max_px_;
+    job.inv_res = static_cast<float>(inv_res);
+    job.tmax = tmax;
+    pf_out_.resize(n_part);
+    t_cast0 = Clock::now();
+    map_->particleLogWeights(job, pf_out_.data());
+    t_cast1 = Clock::now();
+    raw.assign(pf_out_.begin(), pf_out_.end());
+    if (cfg_.mushr.gpu_fused_check) {
+      std::vector<double> ref;
+      Clock::time_point a, b;
+      cpu_raw(ref, a, b);
+      double max_d = 0.0, sum_d = 0.0;
+      size_t n_big = 0;
+      for (size_t i = 0; i < n_part; ++i) {
+        const double e = std::abs(raw[i] - ref[i]);
+        max_d = std::max(max_d, e);
+        sum_d += e;
+        n_big += e > 1e-2 ? 1 : 0;
+      }
+      std::fprintf(stderr, "[mushr] fused check: particles=%zu beams=%zu max|d|=%.4g mean|d|=%.4g n(>0.01)=%zu\n",
+        n_part, n_samp, max_d, sum_d / static_cast<double>(n_part), n_big);
+    }
+  } else {
+    cpu_raw(raw, t_cast0, t_cast1);
+  }
+  for (size_t i = 0; i < n_part; ++i) {
+    lw[i] = squash_eff_ * raw[i];
     particles_[i].logw = lw[i];
   }
   const double lse = log_sum_exp(lw);
