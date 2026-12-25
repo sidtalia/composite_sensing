@@ -766,7 +766,12 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
     // a parked car, stale for a moving one).
     motion_update(dt, odom, fn, candidates_);
   }
+  const auto t1 = std::chrono::steady_clock::now();
+  last_timing_.motion_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
   sensor_update(cloud);
+  const auto t2 = std::chrono::steady_clock::now();
+  last_timing_.sensor_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  last_timing_.resample_ms = 0.0;
   if (last_beams_ == 0) {
     return std::nullopt;
   }
@@ -779,6 +784,7 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   }
   const PoseMap mean = mean_pose();
   resample();
+  last_timing_.resample_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
 
   if (conf_update_) {  // mushr: moving average (CONF_HISTORY_SIZE) of the mean weight; < 1e-20 -> kidnapped
     conf_hist_.push_back(last_log_conf_);

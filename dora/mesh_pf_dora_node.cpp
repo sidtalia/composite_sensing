@@ -485,7 +485,10 @@ private:
           {"lever_m", dm::arr_f64(st_.lever_m)},
           {"select_ms", dm::arr_f64(st_.select_ms)},
           {"conf", dm::arr_f64(st_.conf)},
-          {"reloc", dm::arr_f64(st_.reloc ? 1.0 : 0.0)}}));
+          {"reloc", dm::arr_f64(st_.reloc ? 1.0 : 0.0)},
+          {"motion_ms", dm::arr_f64(st_.motion_ms)},
+          {"sensor_ms", dm::arr_f64(st_.sensor_ms)},
+          {"resample_ms", dm::arr_f64(st_.resample_ms)}}));
   }
 
   // ---------------------------------------------------------------------------------------------- MeshPfNode logic
@@ -1029,6 +1032,7 @@ private:
     bool pf_reloc = false;
     double localize_ms = 0.0;
     MicpLBackend::Timing mt{};
+    ParticleFilterBackend::Timing pf_tm{};
     if (const auto * micp = dynamic_cast<MicpLBackend *>(active_)) {
       const auto t = micp->last_timing();
       mt = t;
@@ -1048,6 +1052,7 @@ private:
       }
     } else if (const auto * pf_backend = dynamic_cast<ParticleFilterBackend *>(active_)) {
       const auto t = pf_backend->last_timing();
+      pf_tm = t;
       mode = t.relocalizing ? "relocalizing" : (pf_backend->tracking() ? "tracking" : "global");
       localize_ms = t.localize_ms;
       inliers = t.n_beams;
@@ -1072,7 +1077,7 @@ private:
       }
     }
     st_ = Status{true, pose && pose->valid, mode, inliers, localize_ms, mt.h_eig, mt.h_weak, mt.lever_m,
-                 mt.select_ms, pf_conf, pf_reloc};
+                 mt.select_ms, pf_conf, pf_reloc, pf_tm.motion_ms, pf_tm.sensor_ms, pf_tm.resample_ms};
     if (pose && pose->valid) {
       const int64_t stamp_out = stamp;
       publish_pose(*pose, stamp_out);
@@ -1253,6 +1258,7 @@ private:
     double select_ms{0.0};
     double conf{std::numeric_limits<double>::quiet_NaN()};  // mushr PF: log_conf_per_beam (kidnap confidence)
     bool reloc{false};                                         // mushr PF: regional global localization running
+    double motion_ms{0.0}, sensor_ms{0.0}, resample_ms{0.0};   // mushr PF: localize() breakdown
   };
   Status st_{};
   int64_t now_ns_{0};

@@ -21,6 +21,9 @@ public:
     double raycast_ms{0};
     double weight_ms{0};
     double localize_ms{0};
+    double motion_ms{0};     // mushr: motion update (all odom steps since the last scan)
+    double sensor_ms{0};     // mushr: beam selection + ray casting + weights
+    double resample_ms{0};   // mushr: mean pose + resampling
     size_t n_rays{0};
     size_t n_beams{0};
     /** mushr: log(mean squashed weight) / (squash * beams), the kidnap confidence. NaN for the mesh PF. */
