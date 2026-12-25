@@ -3,7 +3,8 @@
 #   run_compare.sh INPUTS.npz MAP.obj OUT_DIR [SCENARIOS="tf pose"] [RUNS="ros_a dora ros_b"]
 # Each run writes OUT_DIR/<scenario>/<run>.npz (+ .log); compare.py then checks ros_a vs dora and ros_a vs ros_b.
 # pf scenarios: RUNS="ros_1 .. ros_N dora_1 .. dora_N"; pf_compare.py compares the two ensembles.
-# Env: INSTALL (colcon install dir with mesh_pf_node + mesh_pf_dora), PYTHONPATH_DORA_IO (perception_models checkout).
+# Env: INSTALL (colcon install dir with mesh_pf_node + mesh_pf_dora), PYTHONPATH_DORA_IO (perception_models checkout),
+#      PF_EXTRA_FILE (optional JSON {param: value}: overrides on top of the scenario params).
 set -euo pipefail
 INPUTS=$(realpath "${1:?inputs}"); MAP=${2:?map}; OUT=${3:?out}; SCENARIOS=${SCENARIOS:-tf pose}; RUNS=${RUNS:-ros_a dora ros_b}
 S=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +15,8 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 for sc in $SCENARIOS; do
   D=$OUT/$sc; mkdir -p "$D"
   python3 -c "import sys, yaml, numpy as np; sys.path.insert(0, '$S'); import timeline as tl; \
-inp = dict(np.load('$INPUTS')); yaml.safe_dump(tl.params(inp, '$sc', '$MAP'), open('$D/params.yaml', 'w'), sort_keys=False)"
+inp = dict(np.load('$INPUTS')); import json, os; ex = os.environ.get('PF_EXTRA_FILE'); \
+yaml.safe_dump(tl.params(inp, '$sc', '$MAP', json.load(open(ex)) if ex else None), open('$D/params.yaml', 'w'), sort_keys=False)"
   for run in $RUNS; do
     if [[ $run == ros* ]]; then
       export ROS_DOMAIN_ID=$((40 + RANDOM % 50))
@@ -25,7 +27,7 @@ inp = dict(np.load('$INPUTS')); yaml.safe_dump(tl.params(inp, '$sc', '$MAP'), op
     else
       sed -e "s#__FAKE__#$S/fake_sensor_dora.py#" -e "s#__NODE__#$BIN/mesh_pf_dora#" "$S/fake_dataflow.yml" > "$D/dataflow.yml"
       ( cd "$D" && FAKE_INPUTS=$INPUTS FAKE_SCENARIO=$sc FAKE_OUT=$D/$run.npz MESH_PF_CONFIG=$D/params.yaml \
-        HOUND_DUMP_PARAMS=$D/$run.params.tsv PYTHONPATH=$PYTHONPATH_DORA_IO timeout 600 dora run "$D/dataflow.yml" > "$D/$run.log" 2>&1 ) || echo "dora exit $?"
+        HOUND_DUMP_PARAMS=$D/$run.params.tsv PYTHONPATH=$PYTHONPATH_DORA_IO timeout ${DORA_TIMEOUT:-600} dora run "$D/dataflow.yml" > "$D/$run.log" 2>&1 ) || echo "dora exit $?"
     fi
     tail -1 "$D/$run.log"
   done
