@@ -46,6 +46,8 @@ void read_mushr_pf_params(std::string & pf_model, MushrPfParams & m, D d, I i, S
   m.init_headings = i("mushr_init_headings", m.init_headings);
   m.base_height_m = d("mushr_base_height_m", m.base_height_m);
   m.init_max_slope_deg = d("mushr_init_max_slope_deg", m.init_max_slope_deg);
+  m.init_all_levels = b("mushr_init_all_levels", m.init_all_levels);
+  m.init_clearance_m = d("mushr_init_clearance_m", m.init_clearance_m);
   m.kidnap_detect = b("mushr_kidnap_detect", m.kidnap_detect);
   m.kidnap_log_conf_per_beam = d("mushr_kidnap_log_conf_per_beam", m.kidnap_log_conf_per_beam);
   m.conf_history = i("mushr_conf_history", m.conf_history);

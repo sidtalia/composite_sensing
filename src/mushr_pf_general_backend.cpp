@@ -140,17 +140,24 @@ void MushrPfGeneralBackend::compute_permissible()
   const float ztop = static_cast<float>(bb[5]);
   const float depth = static_cast<float>(bb[5] - bb[2]);
   const double min_nz = std::cos(cfg_.mushr.init_max_slope_deg * kPi / 180.0);
+  // init_all_levels: each column is cast again from just below its last hit (up to kMaxLevels surfaces), so every
+  // floor of a building gets cells, not only the roof. The first surface keeps the old rule; a lower one also needs
+  // init_clearance_m of free space up to the surface above it. Hit normals face the ray, so a slab underside also
+  // looks up-facing: the clearance rejects it (the space above it is the slab).
+  constexpr int kMaxLevels = 32;
+  constexpr float kStep = 0.02f;
+  const size_t chunk = 1u << 18;
+  const size_t total = nx * ny;
   std::vector<Ray> rays;
   std::vector<HitPlane> hits;
-  const size_t chunk = 1u << 18;
+  std::vector<float> z_above;  // z of the last surface hit in each active column
+  size_t below = 0;
   rays.reserve(chunk);
-  size_t done = 0;
-  const size_t total = nx * ny;
-  while (done < total) {
-    const size_t n = std::min(chunk, total - done);
-    rays.resize(n);
-    hits.resize(n);
-    for (size_t k = 0; k < n; ++k) {
+  for (size_t done = 0; done < total; done += chunk) {
+    const size_t n0 = std::min(chunk, total - done);
+    rays.resize(n0);
+    z_above.assign(n0, ztop);
+    for (size_t k = 0; k < n0; ++k) {
       const size_t i = done + k;
       Ray & r = rays[k];
       r.ox = static_cast<float>(bb[0] + g * static_cast<double>(i % nx));
@@ -162,19 +169,42 @@ void MushrPfGeneralBackend::compute_permissible()
       r.dz = -1.0f;
       r.tmax = depth;
     }
-    map_->batchIntersectPlane(rays.data(), hits.data(), n);
-    for (size_t k = 0; k < n; ++k) {
-      const HitPlane & h = hits[k];
-      if (!h.hit || h.nz < min_nz) {
-        continue;
+    for (int level = 0; level < kMaxLevels && !rays.empty(); ++level) {
+      const size_t n = rays.size();
+      hits.resize(n);
+      map_->batchIntersectPlane(rays.data(), hits.data(), n);
+      size_t m = 0;
+      for (size_t k = 0; k < n; ++k) {
+        const HitPlane & h = hits[k];
+        if (!h.hit) {
+          continue;
+        }
+        const float zh = rays[k].oz - h.t;
+        const bool clear = level == 0 || (z_above[k] - zh) >= static_cast<float>(cfg_.mushr.init_clearance_m);
+        if (h.nz >= min_nz && clear) {
+          const Eigen::Vector3d nrm(h.nx, h.ny, h.nz);
+          Cell c;
+          c.p = Eigen::Vector3d(rays[k].ox, rays[k].oy, zh) + cfg_.mushr.base_height_m * nrm;
+          c.tilt = Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d::UnitZ(), nrm);
+          permissible_.push_back(c);
+          below += level > 0;
+        }
+        const float left = rays[k].tmax - h.t - kStep;
+        if (!cfg_.mushr.init_all_levels || left <= 0.0f) {
+          continue;
+        }
+        rays[m] = rays[k];
+        rays[m].oz = zh - kStep;
+        rays[m].tmax = left;
+        z_above[m] = zh;
+        ++m;
       }
-      const Eigen::Vector3d nrm(h.nx, h.ny, h.nz);
-      Cell c;
-      c.p = Eigen::Vector3d(rays[k].ox, rays[k].oy, ztop - h.t) + cfg_.mushr.base_height_m * nrm;
-      c.tilt = Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d::UnitZ(), nrm);
-      permissible_.push_back(c);
+      rays.resize(m);
+      z_above.resize(m);
     }
-    done += n;
+  }
+  if (below > 0) {
+    std::fprintf(stderr, "[mesh_pf] mushr PF: %zu of the drivable cells lie below another surface\n", below);
   }
   std::fprintf(
     stderr, "[mesh_pf] mushr PF: %zu drivable cells of %zu (grid %.2f m, init_bb)\n",
