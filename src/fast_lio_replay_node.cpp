@@ -364,6 +364,7 @@ private:
         T_odom_lio_, sp.T_world_imu, T_base_imu_);
       geometry_msgs::msg::PoseStamped ps;
       ps.header = path.header;
+      ps.header.stamp = rclcpp::Time(sp.stamp_ns);  // each keyframe's own time (the path header is the newest)
       const Eigen::Quaterniond q(T.rotation());
       ps.pose.position.x = T.translation().x();
       ps.pose.position.y = T.translation().y();
