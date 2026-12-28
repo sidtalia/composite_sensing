@@ -1,23 +1,25 @@
 #pragma once
 
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
 #include <Eigen/Geometry>
 
-#include "composite_sensing/mesh_raycaster.hpp"
-#include "composite_sensing/particle_filter_backend.hpp"
+#include "composite_sensing/mesh_localizer_backend.hpp"
+#include "composite_sensing/vulkan_mesh_raycaster.hpp"
 
 namespace composite_sensing
 {
 
 /**
- * mushr_pf's particle filter (prl-mushr/mushr_pf) generalised to 6-DoF against a triangle mesh (Vulkan RT / Embree).
- * Same inputs and outputs as ConstantTwistMeshPfBackend: odom delta in, map<-base mean + 6x6 covariance out.
+ * mushr_pf's particle filter (prl-mushr/mushr_pf) generalised to 6-DoF against a triangle mesh (Vulkan RT).
+ * Odom steps in, map<-base mean + 6x6 covariance out.
  *
  * The math in between is mushr_pf's:
  *  - motion: one step per odom message between the two scans (mushr runs its motion model on every VESC message).
@@ -29,39 +31,51 @@ namespace composite_sensing
  *  - beams: valid returns only (0.01 m < r < max range), evenly spaced in angle (azimuth x elevation cells).
  *  - per-ray model: the precomputed p(r | d) table (z_hit Gaussian, z_short, z_max, z_rand; columns normalised),
  *    in range bins of mushr_range_res_m. A miss is a max-range expected return (range_libc semantics).
- *  - combine: weight = prod_rays p(r|d) ^ squash (in log space; the product underflows at 3-D beam counts).
+ *  - combine: weight = prod_rays p(r|d) ^ squash_eff (in log space; one GPU pass over particles x beams).
  *    The sensor update overwrites the weights (range_libc eval_sensor_model), then low-variance resampling every scan.
  *  - init: drivable cells (down-cast hits on up-facing faces) x mushr_init_headings, every k-th cell, as mushr's
  *    free-cell init. Optional kidnapped detection (moving mean of the mean weight) + regional global localization.
  */
-class MushrPfGeneralBackend : public ParticleFilterBackend
+class MushrPfGeneralBackend
 {
 public:
-  MushrPfGeneralBackend();
-  ~MushrPfGeneralBackend() override;
+  /** Last localize() wall times (ms) and counters. */
+  struct Timing
+  {
+    double fill_ms{0};       // beam selection + pose upload
+    double raycast_ms{0};    // GPU pass
+    double weight_ms{0};     // normalise
+    double localize_ms{0};
+    double motion_ms{0};     // motion update (all odom steps since the last scan)
+    double sensor_ms{0};     // beam selection + ray casting + weights
+    double resample_ms{0};   // mean pose + resampling
+    size_t n_rays{0};
+    size_t n_beams{0};
+    /** log(mean squashed weight) / (squash_eff * beams), the kidnap confidence. */
+    double log_conf_per_beam{std::numeric_limits<double>::quiet_NaN()};
+    bool relocalizing{false};
+  };
 
-  void configure(const MeshLocalizerConfig & config) override;
-  void global_init() override;
+  void configure(const MeshLocalizerConfig & config);
+  /** Spread particles over the drivable cells in init_bb (kidnapped / cold start). */
+  void global_init();
+  /** Gaussian scatter around a map<-base pose (xyzw). */
   void seed_from_pose(
     const std::array<double, 3> & translation,
     const std::array<double, 4> & rotation_xyzw,
     double trans_std_m,
-    double rot_std_rad) override;
-  void reset() override;
-  std::optional<PoseMap> localize(const LidarFrame & cloud, const OdomDelta & odom) override;
+    double rot_std_rad);
+  /** Stop filtering until the next seed / global_init (ArUco hunt wait). */
+  void reset();
+  /** One filter step: the odom steps since the last scan, then this scan (sensor frame). nullopt: not localized. */
+  std::optional<PoseMap> localize(const LidarFrame & cloud, const std::vector<OdomStep> & odom);
 
-  const std::string & raycast_backend_used() const override { return raycast_backend_used_; }
-  size_t triangle_count() const override { return map_ ? map_->triangle_count() : 0; }
-  size_t particle_count() const override { return particles_.size(); }
-  bool tracking() const override { return tracking_; }
-  Timing last_timing() const override { return last_timing_; }
-  const char * model_name() const override { return "mushr"; }
-  void snapshot(size_t n, std::vector<float> & out) const override;
-
-  /** Last scan: log(mean squashed weight) / (squash * beams), beams used, regional search active. */
-  double last_log_conf_per_beam() const { return last_log_conf_per_beam_; }
-  size_t last_beams() const { return last_beams_; }
-  bool relocalizing() const { return region_ >= 0; }
+  size_t triangle_count() const { return map_ ? map_->triangle_count() : 0; }
+  size_t particle_count() const { return particles_.size(); }
+  bool tracking() const { return tracking_; }
+  Timing last_timing() const { return last_timing_; }
+  /** Debug: up to n particles (evenly strided) as x, y, z, yaw (map frame), appended to out. */
+  void snapshot(size_t n, std::vector<float> & out) const;
 
 private:
   struct Particle
@@ -83,7 +97,7 @@ private:
   struct FixNoise {double xy, theta, z, rp;};
   /** The fixed noises at anneal_t_s_ after the last (re)initialisation (annealed from init_* to the tracking values). */
   FixNoise fix_noise() const;
-  void motion_update(double dt, const OdomDelta & odom, const FixNoise & fn, std::vector<Particle> & ps);
+  void motion_update(double dt, const std::vector<OdomStep> & odom, const FixNoise & fn, std::vector<Particle> & ps);
   size_t select_beams(const LidarFrame & cloud);
   void sensor_update(const LidarFrame & cloud);
   void resample();
@@ -92,15 +106,11 @@ private:
   void regional_step();
 
   MeshLocalizerConfig cfg_{};
-  std::unique_ptr<MeshRaycaster> map_;
-  std::string raycast_backend_used_{"embree"};
+  std::unique_ptr<VulkanMeshRaycaster> map_;
   std::vector<Particle> particles_;
-  std::vector<Ray> rays_;
-  std::vector<Hit> hits_;
   std::vector<Eigen::Vector3f> beam_dir_base_;
   std::vector<int> beam_r_bin_;
-  std::vector<double> log_table_;  // [r_bin * bins_ + d_bin] = log p(r | d)
-  std::vector<float> log_table_f_;  // same, for the GPU pass
+  std::vector<float> log_table_;  // [r_bin * bins_ + d_bin] = log p(r | d)
   uint64_t table_id_{0};  // bumped by build_table
   std::vector<PfPose> pf_poses_;
   std::vector<PfBeam> pf_beams_;
@@ -115,7 +125,6 @@ private:
   double anneal_t_s_{0.0};  // time since the last (re)initialisation, for the noise annealing
   int64_t last_stamp_ns_{0};
   double last_log_conf_{0.0};
-  double last_log_conf_per_beam_{0.0};
   size_t last_beams_{0};
   double squash_eff_{0.2};
 

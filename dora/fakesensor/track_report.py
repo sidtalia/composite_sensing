@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Summary of a `track` run: map<-odom over time vs its seed (a good run keeps map<-odom near constant; drift = odom
-error + matcher error), and the MICP Hessian report from <run>_status.npz.
+error + matcher error), and the PF status summary from <run>_status.npz.
 usage: track_report.py RUN.npz INPUTS.npz [label]"""
 import sys
 
@@ -28,16 +28,5 @@ try:
     S = np.load(sys.argv[1][:-4] + "_status.npz")
 except FileNotFoundError:
     sys.exit(0)
-e = S["h_eig"]
-ok = np.isfinite(e).all(1) & (e[:, 5] > 0)
-if ok.any():
-    v = S["h_weak"][ok]
-    tr = np.linalg.norm(v[:, :3], axis=1) ** 2                     # share of the weakest direction in translation
-    wv = v[:, :3] / np.maximum(np.linalg.norm(v[:, :3], axis=1, keepdims=True), 1e-9)
-    print(f"  Hessian (unit weights, rotation * L, L med {np.nanmedian(S['lever_m']):.1f} m): "
-          f"lambda_min med {np.median(e[ok, 0]):.3g}  p10 {np.percentile(e[ok, 0], 10):.3g}  "
-          f"lambda_max/min med {np.median(e[ok, 5] / np.maximum(e[ok, 0], 1e-9)):.3g}")
-    print(f"  weakest direction: translation share med {np.median(tr):.2f};  of that |z| med "
-          f"{np.median(np.abs(wv[:, 2])):.2f} (1 = vertical, 0 = horizontal)")
-    print(f"  inliers med {np.nanmedian(S['inliers']):.0f}  localize med {np.nanmedian(S['localize_ms']):.2f} ms  "
-          f"select med {np.nanmedian(S['select_ms']):.2f} ms")
+print(f"  beams med {np.nanmedian(S['inliers']):.0f}  localize med {np.nanmedian(S['localize_ms']):.2f} ms  "
+      f"conf med {np.nanmedian(S['conf']):.3f}  relocalizing scans {int(np.nansum(S['reloc']))}")

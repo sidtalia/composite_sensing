@@ -22,12 +22,6 @@ find_package(OpenCV REQUIRED COMPONENTS core imgcodecs imgproc)
 
 include_directories(include)
 
-# Embree 4 (mesh PF CPU raycast fallback). Optional Vulkan RT if present.
-find_library(EMBREE_LIB NAMES embree4 embree3)
-find_path(EMBREE_INCLUDE_DIR embree4/rtcore.h)
-if(NOT EMBREE_INCLUDE_DIR)
-  find_path(EMBREE_INCLUDE_DIR embree3/rtcore.h)
-endif()
 set(UNITREE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../unilidar_sdk/unitree_lidar_sdk")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   set(UNITREE_SDK_LIB_DIR "${UNITREE_SDK_ROOT}/lib/aarch64")
@@ -267,72 +261,57 @@ else()
     "unitree=${UNITREE_SDK_LIB}")
 endif()
 
-# --- Standalone mesh PF (Embree CPU + optional Vulkan RT) ---------------------
+# --- mesh PF (mushr PF on a prior mesh, Vulkan ray query) ---------------------
 set(BUILD_MESH_PF OFF)
-if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
+find_package(Vulkan QUIET)
+find_program(GLSLANG_VALIDATOR glslangValidator)
+if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
   set(BUILD_MESH_PF ON)
-  message(STATUS "mesh_pf: embree=${EMBREE_LIB}")
-
-  find_package(Vulkan QUIET)
-  find_program(GLSLANG_VALIDATOR glslangValidator)
-  set(HAVE_VULKAN_RT OFF)
-  set(MESH_PF_VULKAN_SRCS)
-  set(MESH_PF_SPV_HEADER)
-  if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
-    set(HAVE_VULKAN_RT ON)
-    set(MESH_PF_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mesh_rayquery.spv.h")
-    add_custom_command(
-      OUTPUT "${MESH_PF_SPV_HEADER}"
-      COMMAND ${GLSLANG_VALIDATOR} -V
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_rayquery.comp"
-        --target-env vulkan1.2
-        --vn kMeshRayquerySpv
-        -o "${MESH_PF_SPV_HEADER}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_rayquery.comp"
-      COMMENT "SPIR-V: mesh_rayquery.comp"
-      VERBATIM
-    )
-    set(MESH_PF_WEIGHTS_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mesh_pf_weights.spv.h")
-    add_custom_command(
-      OUTPUT "${MESH_PF_WEIGHTS_SPV_HEADER}"
-      COMMAND ${GLSLANG_VALIDATOR} -V
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_pf_weights.comp"
-        --target-env vulkan1.2
-        --vn kMeshPfWeightsSpv
-        -o "${MESH_PF_WEIGHTS_SPV_HEADER}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_pf_weights.comp"
-      COMMENT "SPIR-V: mesh_pf_weights.comp"
-      VERBATIM
-    )
-    list(APPEND MESH_PF_SPV_HEADER "${MESH_PF_WEIGHTS_SPV_HEADER}")
-    list(APPEND MESH_PF_VULKAN_SRCS src/vulkan_mesh_raycaster.cpp)
-    set_source_files_properties(
-      src/vulkan_mesh_raycaster.cpp
-      PROPERTIES
-        OBJECT_DEPENDS "${MESH_PF_SPV_HEADER}"
-        COMPILE_FLAGS "-Wno-missing-field-initializers"
-    )
-    message(STATUS "mesh_pf: Vulkan RT enabled (${Vulkan_LIBRARY})")
-  else()
-    message(STATUS
-      "mesh_pf: Vulkan RT disabled "
-      "(Vulkan_FOUND=${Vulkan_FOUND} glslangValidator=${GLSLANG_VALIDATOR})")
-  endif()
+  set(MESH_PF_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mesh_rayquery.spv.h")
+  add_custom_command(
+    OUTPUT "${MESH_PF_SPV_HEADER}"
+    COMMAND ${GLSLANG_VALIDATOR} -V
+      "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_rayquery.comp"
+      --target-env vulkan1.2
+      --vn kMeshRayquerySpv
+      -o "${MESH_PF_SPV_HEADER}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_rayquery.comp"
+    COMMENT "SPIR-V: mesh_rayquery.comp"
+    VERBATIM
+  )
+  set(MESH_PF_WEIGHTS_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mesh_pf_weights.spv.h")
+  add_custom_command(
+    OUTPUT "${MESH_PF_WEIGHTS_SPV_HEADER}"
+    COMMAND ${GLSLANG_VALIDATOR} -V
+      "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_pf_weights.comp"
+      --target-env vulkan1.2
+      --vn kMeshPfWeightsSpv
+      -o "${MESH_PF_WEIGHTS_SPV_HEADER}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_pf_weights.comp"
+    COMMENT "SPIR-V: mesh_pf_weights.comp"
+    VERBATIM
+  )
+  list(APPEND MESH_PF_SPV_HEADER "${MESH_PF_WEIGHTS_SPV_HEADER}")
+  set_source_files_properties(
+    src/vulkan_mesh_raycaster.cpp
+    PROPERTIES
+      OBJECT_DEPENDS "${MESH_PF_SPV_HEADER}"
+      COMPILE_FLAGS "-Wno-missing-field-initializers"
+  )
+  add_custom_target(mesh_pf_rayquery_spv DEPENDS ${MESH_PF_SPV_HEADER})
+  set(MESH_PF_SRCS
+    src/mushr_pf_general_backend.cpp
+    src/assimp_mesh_load.cpp
+    src/vulkan_mesh_raycaster.cpp
+  )
 
   add_executable(mesh_pf_node
     src/mesh_pf_main.cpp
     src/mesh_pf_node.cpp
-    src/constant_twist_mesh_pf_backend.cpp
-    src/mushr_pf_general_backend.cpp
-    src/micp_l_backend.cpp
-    src/assimp_mesh_load.cpp
-    src/embree_mesh_map.cpp
-    src/mesh_raycaster.cpp
-    ${MESH_PF_VULKAN_SRCS}
+    ${MESH_PF_SRCS}
   )
   target_include_directories(mesh_pf_node PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    ${EMBREE_INCLUDE_DIR}
   )
   target_include_directories(mesh_pf_node PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
@@ -347,26 +326,14 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
     tf2_ros
   )
   target_link_libraries(mesh_pf_node
-    ${EMBREE_LIB}
     assimp::assimp
     Eigen3::Eigen
+    Vulkan::Vulkan
   )
-  if(HAVE_VULKAN_RT)
-    target_compile_definitions(mesh_pf_node PRIVATE HOUND_HAVE_VULKAN_RT=1)
-    if(TARGET Vulkan::Vulkan)
-      target_link_libraries(mesh_pf_node Vulkan::Vulkan)
-    else()
-      target_include_directories(mesh_pf_node PRIVATE ${Vulkan_INCLUDE_DIRS})
-      target_link_libraries(mesh_pf_node ${Vulkan_LIBRARIES})
-    endif()
-  endif()
   target_compile_features(mesh_pf_node PUBLIC cxx_std_17)
-  if(HAVE_VULKAN_RT)
-    add_custom_target(mesh_pf_rayquery_spv DEPENDS ${MESH_PF_SPV_HEADER})
-    add_dependencies(mesh_pf_node mesh_pf_rayquery_spv)
-  endif()
+  add_dependencies(mesh_pf_node mesh_pf_rayquery_spv)
 
-  # mesh_pf as a dora node (dora/mesh_pf_dora_node.cpp): same backends, ROS replaced at the edges.
+  # mesh_pf as a dora node (dora/mesh_pf_dora_node.cpp): same backend, ROS replaced at the edges.
   #   colcon build --packages-select composite_sensing --cmake-args -DMESH_PF_DORA_ROOT=<dora v0.5.0 checkout with
   #     cargo build -p dora-node-api-cxx --release done> -DMESH_PF_ARROW_DIR=<dir with include/ and libarrow.so.*>
   if(MESH_PF_DORA_ROOT)
@@ -379,52 +346,36 @@ if(EMBREE_LIB AND EMBREE_INCLUDE_DIR)
     list(GET MESH_PF_ARROW_LIB 0 MESH_PF_ARROW_LIB)
     add_executable(mesh_pf_dora
       dora/mesh_pf_dora_node.cpp
-      src/constant_twist_mesh_pf_backend.cpp
-      src/mushr_pf_general_backend.cpp
-      src/micp_l_backend.cpp
-      src/assimp_mesh_load.cpp
-      src/embree_mesh_map.cpp
-      src/mesh_raycaster.cpp
-      ${MESH_PF_VULKAN_SRCS}
+      ${MESH_PF_SRCS}
       ${MESH_PF_DORA_BRIDGE}/dora-node-api.cc
     )
     target_include_directories(mesh_pf_dora PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include
       ${CMAKE_CURRENT_SOURCE_DIR}/dora
       ${CMAKE_CURRENT_BINARY_DIR}
-      ${EMBREE_INCLUDE_DIR}
       ${MESH_PF_DORA_BRIDGE}
       ${MESH_PF_ARROW_DIR}/include
     )
     # tf2 (BufferCore + LinearMath) and the geometry_msgs structs only: no rclcpp, no DDS.
     ament_target_dependencies(mesh_pf_dora tf2 geometry_msgs)
     target_link_libraries(mesh_pf_dora
-      ${EMBREE_LIB}
       assimp::assimp
       Eigen3::Eigen
+      Vulkan::Vulkan
       yaml-cpp
       ${MESH_PF_DORA_ROOT}/target/release/libdora_node_api_cxx.a
       ${MESH_PF_ARROW_LIB}
       pthread dl z
     )
-    if(HAVE_VULKAN_RT)
-      target_compile_definitions(mesh_pf_dora PRIVATE HOUND_HAVE_VULKAN_RT=1)
-      if(TARGET Vulkan::Vulkan)
-        target_link_libraries(mesh_pf_dora Vulkan::Vulkan)
-      else()
-        target_include_directories(mesh_pf_dora PRIVATE ${Vulkan_INCLUDE_DIRS})
-        target_link_libraries(mesh_pf_dora ${Vulkan_LIBRARIES})
-      endif()
-      add_dependencies(mesh_pf_dora mesh_pf_rayquery_spv)
-    endif()
+    add_dependencies(mesh_pf_dora mesh_pf_rayquery_spv)
     target_compile_features(mesh_pf_dora PUBLIC cxx_std_17)
     set_target_properties(mesh_pf_dora PROPERTIES BUILD_RPATH ${MESH_PF_ARROW_DIR} INSTALL_RPATH ${MESH_PF_ARROW_DIR})
     install(TARGETS mesh_pf_dora DESTINATION lib/${PROJECT_NAME})
   endif()
 else()
   message(WARNING
-    "mesh_pf DISABLED (need libembree-dev). "
-    "embree_lib=${EMBREE_LIB} embree_inc=${EMBREE_INCLUDE_DIR}")
+    "mesh_pf DISABLED (need libvulkan-dev and glslangValidator). "
+    "Vulkan_FOUND=${Vulkan_FOUND} glslangValidator=${GLSLANG_VALIDATOR}")
 endif()
 
 install(TARGETS

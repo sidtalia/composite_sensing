@@ -27,8 +27,9 @@ def send(oid, typ, body):
 
 
 results = {}
-status = {}                                   # stamp -> MICP status extras (Hessian report), saved next to FAKE_OUT
+status = {}                                   # stamp -> PF status (beams, conf, timings), saved next to FAKE_OUT
 parts = {}                                    # stamp -> PF particles (debug_particles_n > 0)
+first_cloud_done = False
 for step in tl.steps(inp, scenario):
     kind, arg = step
     s = tl.stamp_of(inp, step)
@@ -53,9 +54,12 @@ for step in tl.steps(inp, scenario):
                                      "points": np.ascontiguousarray(inp["cloud_pts"][arg], np.float32)})
         r = {}
         t0 = time.time()
+        # the first scan also waits for the node's start-up (a 12 M-triangle mesh takes ~12 s to build on the Orin)
+        tmo = 10.0 if first_cloud_done else float(os.environ.get("FAKE_STARTUP_TIMEOUT_S", "120"))
+        first_cloud_done = True
         while True:
-            ev = node.next(timeout=10.0)
-            if ev is None or time.time() - t0 > 10.0:
+            ev = node.next(timeout=tmo)
+            if ev is None or time.time() - t0 > tmo:
                 raise SystemExit(f"[fake_dora] no status for scan {arg}")
             if ev["type"] != "INPUT":
                 continue
@@ -70,8 +74,8 @@ for step in tl.steps(inp, scenario):
             elif ev["id"] == "particles":   # no ordering across outputs: may come after that scan's status
                 parts[int(b["stamp_ns"])] = np.asarray(b["xyzyaw"], np.float32).reshape(-1, 4)
             elif ev["id"] == "status" and int(b["stamp_ns"]) == s:
-                st = {k: np.asarray(b[k], np.float64) for k in ("h_eig", "h_weak", "lever_m", "select_ms", "inliers", "conf", "reloc",
-                                                                 "localize_ms") if k in b}
+                st = {k: np.asarray(b[k], np.float64) for k in ("inliers", "conf", "reloc",
+                                                                 "localize_ms", "motion_ms", "sensor_ms", "resample_ms") if k in b}
                 status[s] = st
                 break
             else:

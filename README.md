@@ -5,7 +5,7 @@ Stereo + lidar composite sensing for HOUND.
 - **`CameraDevice` / `RealsenseCameraDevice` / `DatasetCameraDevice`** — transport-agnostic stereo/color/depth (RealSense or rail-sim PNG dataset)
 - **`VslamBackend` / `CuvslamBackend`** — VO/SLAM from stereo frames (Isaac `libcuvslam`)
 - **`LidarDevice` / `UnilidarLidarDevice` / `LivoxLidarDevice`** — Unitree + Livox Mid-360(S) (SDK2); Ouster TBD
-- **`MeshLocalizerBackend` / `MicpLBackend` / `ConstantTwistMeshPfBackend`** — mesh localization. After a pose seed, default tracking is MICP-L (Embree raycast correspondences + point-to-plane). PF (`tracking_backend: pf`) for bbox / kidnap. Vulkan `rayQuery` for the PF; MICP-L uses Embree Ng.
+- **`MushrPfGeneralBackend`** — mesh localization: mushr_pf's particle filter in 6-DoF against a prior mesh, one motion step per odom message, sensor update as one Vulkan `rayQuery` pass (particles × beams). Seeded from ArUco / a TF, or global init over drivable cells.
 - **Nodes:** `stereo_composite_modular_node`, `lidar_mesh_composite_node`, `multicam_rail_replay`
 
 ## Known limitation: cuVSLAM
@@ -28,15 +28,14 @@ Or after the package is built/installed:
 ros2 run composite_sensing install_deps.sh
 ```
 
-The script installs apt packages (`libembree-dev`, `libassimp-dev`,
-`libvulkan-dev`, `glslang-tools`, `libeigen3-dev`, …), checks RealSense +
-Unitree SDK + cuVSLAM paths, and exits non-zero if anything required is
-missing. **`glslang-tools` is required** so CMake compiles the Vulkan
-`rayQuery` matcher; without `glslangValidator` on `PATH` at configure
-time, `mesh_pf_node` is Embree-only and `raycast_backend: auto` never
-tries the GPU. Run this script **before** the first `colcon build` of
-this package (see `hound_core/docs/context.md` §4b). If you already
-built Embree-only: install the packages, then
+The script installs apt packages (`libassimp-dev`, `libvulkan-dev`,
+`glslang-tools`, `libeigen3-dev`, …), checks RealSense + Unitree SDK +
+cuVSLAM paths, and exits non-zero if anything required is missing.
+`mesh_pf_node` / `mesh_pf_dora` need `libvulkan-dev` and `glslangValidator`
+at configure time (the shaders are compiled to SPIR-V) and a GPU with
+Vulkan ray query at run time; without them CMake skips the mesh PF. Run
+this script **before** the first `colcon build` of this package (see
+`hound_core/docs/context.md` §4b). After installing missing packages:
 `colcon build --packages-select composite_sensing --cmake-force-configure`.
 
 | Env | Effect |
@@ -84,23 +83,16 @@ ros2 run composite_sensing lidar_mesh_composite_node --ros-args \
   -p localize_hz:=10.0
 ```
 
-## mesh_pf raycast backend
+## mesh_pf
 
-`mesh_pf_node` (SSoT `mesh_pf:`) traces closest-hit rays against a triangle map.
+`mesh_pf_node` (SSoT `mesh_pf:`) and `mesh_pf_dora` run the mushr PF against a triangle map (Vulkan ray query).
 
 `map←odom` is latched on `/tf_static` (same pattern as ArUco) so RViz can
 look up `livox_frame→map` at the cloud stamp. A second static map←odom
 (bag ArUco) will fight it.
 
-| `raycast_backend` | Behavior |
-|---|---|
-| `auto` (default) | Vulkan `rayQuery` (Orin RT cores) if compiled in **and** device creation succeeds, else Embree |
-| `vulkan` | Vulkan only; node fails if RT is unavailable |
-| `embree` | CPU Embree packet intersect (`rtcIntersect4`) |
-
 ```bash
 ros2 run composite_sensing mesh_pf_node --ros-args \
   -p map_file:=/path/to/map.dae \
-  -p cloud_topic:=/livox/cloud \
-  -p raycast_backend:=auto
+  -p cloud_topic:=/livox/cloud
 ```

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,15 +10,15 @@ namespace composite_sensing
 {
 
 /**
- * MushrPfGeneralBackend: mushr_pf's math, 6-DoF, odom-driven. Defaults = the mushr_pf constants. Node parameters are
- * the field names with a "mushr_" prefix.
+ * MushrPfGeneralBackend: mushr_pf's math, 6-DoF, odom-driven. Defaults = the tested setup (bag 0830, def_pf).
+ * Node parameters are the field names with a "mushr_" prefix.
  */
 struct MushrPfParams
 {
   /**
    * Motion: one step per odom message between two scans (mushr_pf: one per VESC message). Each step's 6-DoF body
-   * twist gets white noise, then the fixed noises below are added. odom_hz only splits a delta that arrives without
-   * its odom steps (no odom queue in the caller).
+   * twist gets white noise, then the fixed noises below are added. odom_hz only sets the number of zero-motion steps
+   * when a scan has no odom steps (the first scan after a seed).
    */
   double odom_hz{200.0};
   double twist_v_noise{0.02};   // m/s, each body axis, per odom step
@@ -45,15 +44,13 @@ struct MushrPfParams
   double z_rand{0.05};
   double sigma_hit_px{8.0};     // SIGMA_HIT, in range bins
   double range_res_m{0.05};     // range bin (mushr: the occupancy map resolution)
-  double squash{0.2};           // INV_SQUASH_FACTOR: weight = prod(p)^squash
-  /** > 0: exponent = squash * squash_ref_beams / beams (mushr_pf: ~60 rays), so sharpness does not grow with beams. */
-  double squash_ref_beams{60.0};  // default "ref60"; 0 = literal mushr (squash applied to the full beam product)
-  /** Beam selection: "angular" (evenly spaced in azimuth x elevation; mushr: every k-th valid ray) or "random". */
-  std::string beam_select{"angular"};
+  /** weight = prod(p)^(squash * squash_ref_beams / beams): mushr's prod(p)^0.2 over ~60 rays, at any beam count. */
+  double squash{0.2};
+  double squash_ref_beams{60.0};
   /** Global init: drivable cells (down-cast hits on up-facing faces in init_bb) x headings, as mushr's free cells. */
   double init_grid_m{0.25};
   int init_headings{4};
-  double base_height_m{0.0};    // base_link above the ground
+  double base_height_m{0.42};   // base_link above the ground (Hound, dbxle_2_0.xml)
   double init_max_slope_deg{30.0};
   /** Global init: keep every up-facing surface down each column (all floors of a building), not only the first.
    *  Off by default: hit normals are flipped to face the ray, so the ground inside a solid (closed) building block
@@ -66,17 +63,10 @@ struct MushrPfParams
   bool kidnap_detect{false};
   /** Threshold on the moving mean of log(mean squashed weight) / (squash * beams): mushr's 1e-20 at 60 rays, 0.2. */
   // Calibrated on bag 0830 with the defaults (2026-12-24): correct runs min -5.30, kidnapped seed median -5.38.
-  // (literal mushr 1e-20: -3.8376)
   double kidnap_log_conf_per_beam{-5.35};
   int conf_history{10};
   int regions{25};
   int regional_rounds{5};
-  /** Global init runs the regional search (mushr global_localization()) instead of one spread over init_bb. */
-  bool global_regional{false};
-  /** Sensor update as one GPU pass (ray cast + table + per-particle sum) when the raycaster supports it. */
-  bool gpu_fused{true};
-  /** Debug: also run the CPU path each scan and print the log-weight difference (slow). */
-  bool gpu_fused_check{false};
 };
 
 /** Pose of base_link in map (FLU / ROS REP-103). rotation = xyzw. */
@@ -89,12 +79,12 @@ struct PoseMap
    * Rotation block is the rotation-vector tangent at the mean (map frame).
    */
   std::array<double, 36> covariance{};
-  /** sqrt(max(var_x, var_y)); floor applied. Legacy EKF scalar. */
+  /** sqrt(max(var_x, var_y)); floor applied. */
   double position_stddev_m{0.5};
   bool valid{false};
 };
 
-/** Incremental odom: T_base(t−1)←base(t), motion in the previous body frame. */
+/** One odom message: T_base(t−1)←base(t), motion in the previous body frame. */
 struct OdomStep
 {
   double dt{0.0};  // s
@@ -102,112 +92,20 @@ struct OdomStep
   std::array<double, 4> rotation_xyzw{0, 0, 0, 1};
 };
 
-struct OdomDelta
-{
-  bool valid{false};
-  std::array<double, 3> translation{0, 0, 0};
-  std::array<double, 4> rotation_xyzw{0, 0, 0, 1};
-  /** The odom messages between the two scans, in order; they compose to translation/rotation. May be empty. */
-  std::vector<OdomStep> steps;
-};
-
 struct MeshLocalizerConfig
 {
   std::string map_file;
-  std::string map_frame{"map"};
-  std::string base_frame{"base_link"};
   /** Extrinsic: lidar pose in base_link (xyz meters, xyzw). */
   std::array<double, 3> t_base_lidar{0, 0, 0};
   std::array<double, 4> q_base_lidar{0, 0, 0, 1};  // xyzw
-  int num_particles{100000};
-  /** Ensemble size after a pose/TF seed (RMCL pose-init analogue). 0 = same as num_particles. */
-  int tracking_particles{10000};
-  int beam_samples{64};
+  /** Particle count for global init, seeds and tracking. */
+  int num_particles{1024};
+  int beam_samples{1024};
   double localize_hz{10.0};
-  /** Uniform init bounding box [xmin,ymin,zmin,xmax,ymax,zmax] meters. */
-  std::array<double, 6> init_bb{-10, -10, 0, 10, 10, 2};
-  /** Uniform init attitude [min, max] rad (ZYX / tf2 RPY). ±45° roll/pitch. */
-  std::array<double, 2> init_roll{-0.7853981633974483, 0.7853981633974483};
-  std::array<double, 2> init_pitch{-0.7853981633974483, 0.7853981633974483};
-  std::array<double, 2> init_yaw{-3.14159, 3.14159};
-  double still_trans_noise_m{0.05};
-  double still_rp_noise_rad{0.05};   // roll & pitch
-  double still_yaw_noise_rad{0.05};
-  double dist_noise_gain{0.1};   // σ_trans += gain * |Δp|
-  double rot_rp_noise_gain{0.2};
-  double rot_yaw_noise_gain{0.2};
-  double tracking_still_trans_noise_m{0.01};
-  double tracking_still_rp_noise_rad{0.008726646259971648};
-  double tracking_still_yaw_noise_rad{0.008726646259971648};
-  double tracking_dist_noise_gain{0.02};
-  double tracking_rot_rp_noise_gain{0.05};
-  double tracking_rot_yaw_noise_gain{0.05};
-  /**
-   * Tracking motion prior: "odom" (TF delta), "twist" (mean velocity),
-   * "still" (Δ=0, sample around last pose + process noise).
-   */
-  std::string tracking_motion{"odom"};
-  double twist_lpf_alpha{0.3};   // 0..1, higher = snappier
-  double dist_sigma_m{0.25};     // sensor model
+  /** Global init box [xmin,ymin,zmin,xmax,ymax,zmax] meters. */
+  std::array<double, 6> init_bb{-20, -20, 0, 20, 20, 2};
   double max_ray_range_m{50.0};
-  bool global_init_on_start{true};
-  /** "auto" (Vulkan RT then Embree), "vulkan", or "embree". */
-  std::string raycast_backend{"auto"};
-  /** Tracking after pose seed: "pf" (particles) or "micp" (MICP-L P2L). */
-  std::string tracking_backend{"micp"};
-  int micp_iterations{5};
-  int micp_samples{1024};
-  double micp_max_dist_m{0.5};
-  double micp_adaptive_max_dist_min_m{0.05};
-  /**
-   * Which micp_samples points the GN uses: "random" (uniform from the cloud) or "stable" (geometrically stable
-   * sampling, Gelfand et al. 3DIM 2003: ray-cast a pool of micp_pool points once at the predicted pose, then pick
-   * greedily so every eigen-direction of the 6x6 point-to-plane covariance gets constrained: walls vs ground balanced).
-   */
-  std::string micp_sampling{"random"};
-  int micp_pool{4096};
-  /** Rotation scale (m) for stable sampling and the Hessian report; <= 0: mean lever arm of the pool / inliers. */
-  double micp_stable_length_m{0.0};
-
-  /** Particle filter math: "mesh" (ConstantTwistMeshPfBackend) or "mushr" (MushrPfGeneralBackend). */
-  std::string pf_model{"mesh"};
   MushrPfParams mushr{};
 };
-
-/**
- * Map-relative localizer. Tracking motion is odom delta, constant-twist,
- * or still (Δ=0 around last pose), see MeshLocalizerConfig::tracking_motion.
- */
-class MeshLocalizerBackend
-{
-public:
-  virtual ~MeshLocalizerBackend() = default;
-
-  virtual void configure(const MeshLocalizerConfig & config) = 0;
-
-  /** Spread particles uniformly over init_bb (kidnapped / cold start). */
-  virtual void global_init() = 0;
-
-  /**
-   * Gaussian scatter around a map←base pose (xyzw). Used to seed from an
-   * existing TF (e.g. map←odom ∘ odom←base) without touching init_bb.
-   */
-  virtual void seed_from_pose(
-    const std::array<double, 3> & translation,
-    const std::array<double, 4> & rotation_xyzw,
-    double trans_std_m,
-    double rot_std_rad) = 0;
-
-  /** Stop filtering until the next seed / global_init (ArUco hunt wait). */
-  virtual void reset() = 0;
-
-  /**
-   * One filter step on a lidar cloud in the sensor frame.
-   * Returns nullopt if not yet localized / map missing.
-   */
-  virtual std::optional<PoseMap> localize(
-    const LidarFrame & cloud, const OdomDelta & odom = {}) = 0;
-};
-
 
 }  // namespace composite_sensing

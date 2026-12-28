@@ -2,8 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <string>
 
 namespace composite_sensing
 {
@@ -64,35 +62,5 @@ struct PfWeightJob
   float inv_res{0.f};
   float tmax{0.f};
 };
-
-class MeshRaycaster
-{
-public:
-  virtual ~MeshRaycaster() = default;
-
-  /** True when particleLogWeights runs the whole sensor update in one GPU pass. */
-  virtual bool hasParticleLogWeights() const { return false; }
-  /** Fused ray cast + table lookup + per-particle sum. out has job.n_particles floats. */
-  virtual void particleLogWeights(const PfWeightJob & /*job*/, float * /*out*/) {}
-
-  virtual const char * backend_name() const = 0;
-  virtual size_t triangle_count() const = 0;
-
-  /** Closest-hit intersect. hits[i].hit == 0 on miss (t undefined). */
-  virtual void batchIntersect(const Ray * rays, Hit * hits, size_t n) = 0;
-
-  /** Closest-hit with face normal (for point-to-plane registration). */
-  virtual void batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n) = 0;
-};
-
-/**
- * Create a raycaster for map_file.
- * backend: "auto" (Vulkan RT then Embree), "vulkan", or "embree".
- * used: optional, filled with the backend actually constructed.
- */
-std::unique_ptr<MeshRaycaster> create_mesh_raycaster(
-  const std::string & mesh_path,
-  const std::string & backend,
-  std::string * used = nullptr);
 
 }  // namespace composite_sensing

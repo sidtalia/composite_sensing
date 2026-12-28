@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "composite_sensing/assimp_mesh_load.hpp"
@@ -10,23 +11,24 @@ namespace composite_sensing
 {
 
 /** Headless Vulkan rayQuery closest-hit against a static triangle mesh. */
-class VulkanMeshRaycaster : public MeshRaycaster
+class VulkanMeshRaycaster
 {
 public:
   VulkanMeshRaycaster(const VulkanMeshRaycaster &) = delete;
   VulkanMeshRaycaster & operator=(const VulkanMeshRaycaster &) = delete;
-  ~VulkanMeshRaycaster() override;
+  ~VulkanMeshRaycaster();
 
+  /** Loads the mesh file and builds the acceleration structure. Throws without a ray-query GPU. */
+  static std::unique_ptr<VulkanMeshRaycaster> create(const std::string & mesh_path);
   static std::unique_ptr<VulkanMeshRaycaster> create(const TriangleMesh & mesh);
 
-  const char * backend_name() const override { return "vulkan"; }
-  size_t triangle_count() const override { return triangle_count_; }
-  void batchIntersect(const Ray * rays, Hit * hits, size_t n) override;
-  /** GPU closest hit; normal from the hit primitive's vertices on the host. */
-  void batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n) override;
-  bool hasParticleLogWeights() const override { return true; }
-  /** One dispatch: n_particles workgroups, threads over beams, shared-memory sum per particle. */
-  void particleLogWeights(const PfWeightJob & job, float * out) override;
+  size_t triangle_count() const { return triangle_count_; }
+  /** Closest hit. hits[i].hit == 0 on a miss (t undefined). */
+  void batchIntersect(const Ray * rays, Hit * hits, size_t n);
+  /** GPU closest hit; normal from the hit primitive's vertices on the host, flipped to face the ray. */
+  void batchIntersectPlane(const Ray * rays, HitPlane * hits, size_t n);
+  /** Fused PF sensor update, one dispatch: n_particles workgroups, threads over beams, shared-memory sum. */
+  void particleLogWeights(const PfWeightJob & job, float * out);
 
 private:
   VulkanMeshRaycaster() = default;

@@ -246,15 +246,7 @@ struct VulkanMeshRaycaster::Impl
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.pNext = (flags.flags != 0) ? &flags : nullptr;
     ai.allocationSize = req.size;
-    try {
-      ai.memoryTypeIndex = find_memory_type(phys, req.memoryTypeBits, mem_flags);
-    } catch (const std::exception &) {
-      if (map) {
-        throw;
-      }
-      ai.memoryTypeIndex = find_memory_type(
-        phys, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    }
+    ai.memoryTypeIndex = find_memory_type(phys, req.memoryTypeBits, mem_flags);
     check(vkAllocateMemory(device, &ai, nullptr, &b.memory), "vkAllocateMemory");
     check(vkBindBufferMemory(device, b.buffer, b.memory, 0), "vkBindBufferMemory");
 
@@ -462,6 +454,11 @@ struct PfPush
 
 VulkanMeshRaycaster::~VulkanMeshRaycaster() = default;
 
+std::unique_ptr<VulkanMeshRaycaster> VulkanMeshRaycaster::create(const std::string & mesh_path)
+{
+  return create(TriangleMesh::load(mesh_path));
+}
+
 std::unique_ptr<VulkanMeshRaycaster> VulkanMeshRaycaster::create(const TriangleMesh & mesh)
 {
   auto out = std::unique_ptr<VulkanMeshRaycaster>(new VulkanMeshRaycaster());
@@ -632,6 +629,7 @@ void VulkanMeshRaycaster::init(const TriangleMesh & mesh)
 
   const VkMemoryPropertyFlags host =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  const VkMemoryPropertyFlags gpu = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
   const VkBufferUsageFlags as_input =
     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
@@ -677,7 +675,7 @@ void VulkanMeshRaycaster::init(const TriangleMesh & mesh)
     I.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
     &blas_info, &prim_count, &blas_size);
 
-  I.blas_store = I.create_buffer(blas_size.accelerationStructureSize, as_store, host, false);
+  I.blas_store = I.create_buffer(blas_size.accelerationStructureSize, as_store, gpu, false);
   VkAccelerationStructureCreateInfoKHR blas_ci{
     VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
   blas_ci.buffer = I.blas_store.buffer;
@@ -736,7 +734,7 @@ void VulkanMeshRaycaster::init(const TriangleMesh & mesh)
     I.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
     &tlas_info, &inst_count, &tlas_size);
 
-  I.tlas_store = I.create_buffer(tlas_size.accelerationStructureSize, as_store, host, false);
+  I.tlas_store = I.create_buffer(tlas_size.accelerationStructureSize, as_store, gpu, false);
   VkAccelerationStructureCreateInfoKHR tlas_ci{
     VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
   tlas_ci.buffer = I.tlas_store.buffer;
@@ -748,7 +746,7 @@ void VulkanMeshRaycaster::init(const TriangleMesh & mesh)
 
   scratch_sz = std::max(scratch_sz, tlas_size.buildScratchSize);
   scratch_sz = (scratch_sz + I.scratch_align - 1) & ~(static_cast<VkDeviceSize>(I.scratch_align) - 1);
-  I.scratch = I.create_buffer(scratch_sz, scratch_usage, host, false);
+  I.scratch = I.create_buffer(scratch_sz, scratch_usage, gpu, false);
 
   blas_info.dstAccelerationStructure = I.blas;
   blas_info.scratchData.deviceAddress = I.scratch.address;
@@ -1056,7 +1054,7 @@ void VulkanMeshRaycaster::batchIntersectPlane(const Ray * rays, HitPlane * hits,
     const float * fn = &face_normals_[3 * static_cast<size_t>(g.pad0)];
     float nx = fn[0], ny = fn[1], nz = fn[2];
     if (nx == 0.f && ny == 0.f && nz == 0.f) {
-      nz = 1.f;  // degenerate face: same fallback as the Embree path
+      nz = 1.f;  // degenerate face: treat as up-facing
     }
     const Ray & r = rays[i];
     if (nx * r.dx + ny * r.dy + nz * r.dz > 0.f) {  // face the incoming ray

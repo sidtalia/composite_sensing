@@ -71,9 +71,6 @@ double log_sum_exp(const std::vector<double> & v)
 
 }  // namespace
 
-MushrPfGeneralBackend::MushrPfGeneralBackend() = default;
-MushrPfGeneralBackend::~MushrPfGeneralBackend() = default;
-
 void MushrPfGeneralBackend::build_table()
 {
   // mushr_pf SensorModel.precompute_sensor_model(): element (r, d) = p(observed r | expected d), in range bins.
@@ -81,7 +78,7 @@ void MushrPfGeneralBackend::build_table()
   bins_ = max_px_ + 1;
   const double var = cfg_.mushr.sigma_hit_px * cfg_.mushr.sigma_hit_px;
   const double p_rand = 1.0 / static_cast<double>(max_px_);
-  log_table_.assign(static_cast<size_t>(bins_) * static_cast<size_t>(bins_), 0.0);
+  log_table_.assign(static_cast<size_t>(bins_) * static_cast<size_t>(bins_), 0.0f);
   std::vector<double> col(static_cast<size_t>(bins_));
   for (int d = 0; d < bins_; ++d) {
     double sum = 0.0;
@@ -98,10 +95,9 @@ void MushrPfGeneralBackend::build_table()
     }
     for (int r = 0; r < bins_; ++r) {  // table /= table.sum(axis=0)
       log_table_[static_cast<size_t>(r) * static_cast<size_t>(bins_) + static_cast<size_t>(d)] =
-        std::log(std::max(col[static_cast<size_t>(r)] / sum, 1e-300));
+        static_cast<float>(std::log(std::max(col[static_cast<size_t>(r)] / sum, 1e-300)));
     }
   }
-  log_table_f_.assign(log_table_.begin(), log_table_.end());
   ++table_id_;
 }
 
@@ -115,7 +111,7 @@ void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
   if (cfg_.mushr.range_res_m <= 0.0 || cfg_.max_ray_range_m <= 0.0) {
     throw std::runtime_error("MushrPfGeneralBackend: mushr_range_res_m and max_ray_range_m must be > 0");
   }
-  map_ = create_mesh_raycaster(cfg_.map_file, cfg_.raycast_backend, &raycast_backend_used_);
+  map_ = VulkanMeshRaycaster::create(cfg_.map_file);
   build_table();
   permissible_.clear();
   regions_.clear();
@@ -254,9 +250,6 @@ void MushrPfGeneralBackend::global_init()
   conf_update_ = cfg_.mushr.kidnap_detect;
   conf_hist_.clear();
   last_stamp_ns_ = 0;
-  if (cfg_.mushr.global_regional) {
-    start_regional();  // mushr global_localization(): region by region, the best of each kept
-  }
 }
 
 void MushrPfGeneralBackend::seed_from_pose(
@@ -266,7 +259,7 @@ void MushrPfGeneralBackend::seed_from_pose(
   double rot_std_rad)
 {
   std::lock_guard<std::mutex> lock(mu_);
-  const int n = cfg_.tracking_particles > 0 ? cfg_.tracking_particles : std::max(1, cfg_.num_particles);
+  const int n = std::max(1, cfg_.num_particles);
   particles_.assign(static_cast<size_t>(n), {});
   std::normal_distribution<double> nt(0.0, std::max(1e-6, trans_std_m));
   std::normal_distribution<double> nr(0.0, std::max(1e-6, rot_std_rad));
@@ -312,37 +305,19 @@ MushrPfGeneralBackend::FixNoise MushrPfGeneralBackend::fix_noise() const
 }
 
 void MushrPfGeneralBackend::motion_update(
-  double dt, const OdomDelta & odom, const FixNoise & fn, std::vector<Particle> & ps)
+  double dt, const std::vector<OdomStep> & odom, const FixNoise & fn, std::vector<Particle> & ps)
 {
   // mushr KinematicMotionModel.apply_motion_model() once per odom message, with the car model replaced by the odom
   // step: body twist + white noise (6-DoF), then fixed x/y/z (map frame), yaw about map z, roll/pitch (body).
-  std::vector<OdomStep> steps;
-  if (odom.valid && !odom.steps.empty()) {
-    steps = odom.steps;
-  } else {
-    // No odom steps (no queue in the caller, or no odom): split the delta (or no motion) evenly at odom_hz.
+  std::vector<OdomStep> steps = odom;
+  if (steps.empty()) {
+    // No odom pair yet (first scan after a seed): zero-motion steps at odom_hz over the scan interval.
     if (dt <= 0.0 || dt > 1.0) {
       dt = 1.0 / std::max(1.0, cfg_.localize_hz);
     }
     const int k = std::max(1, static_cast<int>(std::lround(dt * cfg_.mushr.odom_hz)));
     OdomStep s;
     s.dt = dt / static_cast<double>(k);
-    if (odom.valid) {
-      const Eigen::Quaterniond dq = q_xyzw(
-        odom.rotation_xyzw[0], odom.rotation_xyzw[1], odom.rotation_xyzw[2], odom.rotation_xyzw[3]);
-      const Eigen::Quaterniond dq_s = Eigen::Quaterniond::Identity().slerp(1.0 / static_cast<double>(k), dq).normalized();
-      // k equal screw steps compose to the delta: t_s solves sum_j R_s^j t_s = t.
-      Eigen::Matrix3d sum = Eigen::Matrix3d::Zero();
-      Eigen::Matrix3d Rj = Eigen::Matrix3d::Identity();
-      for (int j = 0; j < k; ++j) {
-        sum += Rj;
-        Rj = Rj * dq_s.toRotationMatrix();
-      }
-      const Eigen::Vector3d t_s =
-        sum.colPivHouseholderQr().solve(Eigen::Vector3d(odom.translation[0], odom.translation[1], odom.translation[2]));
-      s.translation = {t_s.x(), t_s.y(), t_s.z()};
-      s.rotation_xyzw = {dq_s.x(), dq_s.y(), dq_s.z(), dq_s.w()};
-    }
     steps.assign(static_cast<size_t>(k), s);
   }
 
@@ -418,12 +393,7 @@ size_t MushrPfGeneralBackend::select_beams(const LidarFrame & cloud)
     beam_r_bin_.clear();
     return 0;
   }
-  if (cfg_.mushr.beam_select == "random") {
-    std::uniform_int_distribution<size_t> u(0, valid.size() - 1);
-    for (size_t i = 0; i < want; ++i) {
-      pick.push_back(valid[u(rng_)]);
-    }
-  } else {
+  {
     // 3-D "every k-th ray": azimuth x elevation cells sized for `want` cells over the cloud's elevation span; the
     // first return in each occupied cell, then evenly spaced cells if there are more than `want`.
     double el_lo = 1e9, el_hi = -1e9;
@@ -498,133 +468,67 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
   const auto t_fill0 = Clock::now();
   const size_t n_samp = select_beams(cloud);
   last_beams_ = n_samp;
-  // mushr: prod(p)^0.2 over ~60 rays. squash_ref_beams > 0 keeps that total sharpness at any beam count.
-  squash_eff_ = cfg_.mushr.squash_ref_beams > 0 && n_samp > 0
-    ? cfg_.mushr.squash * cfg_.mushr.squash_ref_beams / static_cast<double>(n_samp)
-    : cfg_.mushr.squash;
   if (n_samp == 0) {
     return;
   }
+  // mushr: prod(p)^0.2 over ~60 rays; squash_ref_beams keeps that total sharpness at any beam count.
+  squash_eff_ = cfg_.mushr.squash * cfg_.mushr.squash_ref_beams / static_cast<double>(n_samp);
   const size_t n_part = particles_.size();
-  const size_t n_rays = n_part * n_samp;
   const Eigen::Vector3d t_bl(cfg_.t_base_lidar[0], cfg_.t_base_lidar[1], cfg_.t_base_lidar[2]);
-  const float tmax = static_cast<float>(cfg_.max_ray_range_m);
-  const double inv_res = 1.0 / cfg_.mushr.range_res_m;
-  std::vector<double> lw(n_part);
 
-  // CPU reference: build all rays, cast, then sum table lookups per particle.
-  const auto cpu_raw = [&](std::vector<double> & raw, Clock::time_point & t_cast0, Clock::time_point & t_cast1) {
-    if (rays_.size() < n_rays) {
-      rays_.resize(n_rays);
-      hits_.resize(n_rays);
-    }
-    size_t k = 0;
-    for (const auto & p : particles_) {
-      const Eigen::Matrix3f R = p.q.toRotationMatrix().cast<float>();
-      const Eigen::Vector3d o = p.q * t_bl + p.p;
-      for (size_t s = 0; s < n_samp; ++s, ++k) {
-        const Eigen::Vector3f d = R * beam_dir_base_[s];
-        Ray & ray = rays_[k];
-        ray.ox = static_cast<float>(o.x());
-        ray.oy = static_cast<float>(o.y());
-        ray.oz = static_cast<float>(o.z());
-        ray.tmin = 0.0f;
-        ray.dx = d.x();
-        ray.dy = d.y();
-        ray.dz = d.z();
-        ray.tmax = tmax;
-      }
-    }
-    t_cast0 = Clock::now();
-    map_->batchIntersect(rays_.data(), hits_.data(), n_rays);
-    t_cast1 = Clock::now();
-    // range_libc eval_sensor_model: weight = prod table[r][d] (overwrites), then np.power(weights, INV_SQUASH_FACTOR).
-    raw.assign(n_part, 0.0);
-    k = 0;
-    for (size_t i = 0; i < n_part; ++i) {
-      double acc = 0.0;
-      for (size_t s = 0; s < n_samp; ++s, ++k) {
-        const int d = hits_[k].hit
-          ? std::clamp(static_cast<int>(static_cast<double>(hits_[k].t) * inv_res), 0, max_px_)
-          : max_px_;
-        acc += log_table_[static_cast<size_t>(beam_r_bin_[s]) * static_cast<size_t>(bins_) + static_cast<size_t>(d)];
-      }
-      raw[i] = acc;
-    }
-  };
-
-  Clock::time_point t_cast0, t_cast1;
-  std::vector<double> raw;
-  if (cfg_.mushr.gpu_fused && map_->hasParticleLogWeights()) {
-    // One GPU pass: n_part workgroups x beams. Upload poses + beams, get n_part sums back.
-    pf_poses_.resize(n_part);
-    for (size_t i = 0; i < n_part; ++i) {
-      const auto & p = particles_[i];
-      const Eigen::Matrix3f R = p.q.toRotationMatrix().cast<float>();
-      const Eigen::Vector3d o = p.q * t_bl + p.p;
-      float * r = pf_poses_[i].r;
-      for (int row = 0; row < 3; ++row) {
-        r[4 * row + 0] = R(row, 0);
-        r[4 * row + 1] = R(row, 1);
-        r[4 * row + 2] = R(row, 2);
-        r[4 * row + 3] = static_cast<float>(o[row]);
-      }
-    }
-    pf_beams_.resize(n_samp);
-    for (size_t s = 0; s < n_samp; ++s) {
-      pf_beams_[s] = {beam_dir_base_[s].x(), beam_dir_base_[s].y(), beam_dir_base_[s].z(),
-        static_cast<uint32_t>(beam_r_bin_[s])};
-    }
-    PfWeightJob job;
-    job.poses = pf_poses_.data();
-    job.n_particles = n_part;
-    job.beams = pf_beams_.data();
-    job.n_beams = n_samp;
-    job.table = log_table_f_.data();
-    job.bins = static_cast<uint32_t>(bins_);
-    job.table_id = table_id_;
-    job.max_px = max_px_;
-    job.inv_res = static_cast<float>(inv_res);
-    job.tmax = tmax;
-    pf_out_.resize(n_part);
-    t_cast0 = Clock::now();
-    map_->particleLogWeights(job, pf_out_.data());
-    t_cast1 = Clock::now();
-    raw.assign(pf_out_.begin(), pf_out_.end());
-    if (cfg_.mushr.gpu_fused_check) {
-      std::vector<double> ref;
-      Clock::time_point a, b;
-      cpu_raw(ref, a, b);
-      double max_d = 0.0, sum_d = 0.0;
-      size_t n_big = 0;
-      for (size_t i = 0; i < n_part; ++i) {
-        const double e = std::abs(raw[i] - ref[i]);
-        max_d = std::max(max_d, e);
-        sum_d += e;
-        n_big += e > 1e-2 ? 1 : 0;
-      }
-      std::fprintf(stderr, "[mushr] fused check: particles=%zu beams=%zu max|d|=%.4g mean|d|=%.4g n(>0.01)=%zu\n",
-        n_part, n_samp, max_d, sum_d / static_cast<double>(n_part), n_big);
-    }
-  } else {
-    cpu_raw(raw, t_cast0, t_cast1);
-  }
+  // One GPU pass (range_libc eval_sensor_model): per particle, sum over beams of log table[r][d]. Upload poses +
+  // beams, get n_part sums back.
+  pf_poses_.resize(n_part);
   for (size_t i = 0; i < n_part; ++i) {
-    lw[i] = squash_eff_ * raw[i];
+    const auto & p = particles_[i];
+    const Eigen::Matrix3f R = p.q.toRotationMatrix().cast<float>();
+    const Eigen::Vector3d o = p.q * t_bl + p.p;
+    float * r = pf_poses_[i].r;
+    for (int row = 0; row < 3; ++row) {
+      r[4 * row + 0] = R(row, 0);
+      r[4 * row + 1] = R(row, 1);
+      r[4 * row + 2] = R(row, 2);
+      r[4 * row + 3] = static_cast<float>(o[row]);
+    }
+  }
+  pf_beams_.resize(n_samp);
+  for (size_t s = 0; s < n_samp; ++s) {
+    pf_beams_[s] = {beam_dir_base_[s].x(), beam_dir_base_[s].y(), beam_dir_base_[s].z(),
+      static_cast<uint32_t>(beam_r_bin_[s])};
+  }
+  PfWeightJob job;
+  job.poses = pf_poses_.data();
+  job.n_particles = n_part;
+  job.beams = pf_beams_.data();
+  job.n_beams = n_samp;
+  job.table = log_table_.data();
+  job.bins = static_cast<uint32_t>(bins_);
+  job.table_id = table_id_;
+  job.max_px = max_px_;
+  job.inv_res = static_cast<float>(1.0 / cfg_.mushr.range_res_m);
+  job.tmax = static_cast<float>(cfg_.max_ray_range_m);
+  pf_out_.resize(n_part);
+  const auto t_cast0 = Clock::now();
+  map_->particleLogWeights(job, pf_out_.data());
+  const auto t_cast1 = Clock::now();
+
+  // weight = prod p ^ squash_eff (log space), normalised.
+  std::vector<double> lw(n_part);
+  for (size_t i = 0; i < n_part; ++i) {
+    lw[i] = squash_eff_ * pf_out_[i];
     particles_[i].logw = lw[i];
   }
   const double lse = log_sum_exp(lw);
   last_log_conf_ = lse - std::log(static_cast<double>(n_part));  // log mean(weights) before normalising
-  last_log_conf_per_beam_ = last_log_conf_ / (squash_eff_ * static_cast<double>(n_samp));
   for (size_t i = 0; i < n_part; ++i) {
     particles_[i].weight = std::exp(lw[i] - lse);
   }
   last_timing_.fill_ms = ms(t_fill0, t_cast0);
   last_timing_.raycast_ms = ms(t_cast0, t_cast1);
   last_timing_.weight_ms = ms(t_cast1, Clock::now());
-  last_timing_.n_rays = n_rays;
+  last_timing_.n_rays = n_part * n_samp;
   last_timing_.n_beams = n_samp;
-  last_timing_.log_conf_per_beam = last_log_conf_per_beam_;
+  last_timing_.log_conf_per_beam = last_log_conf_ / (squash_eff_ * static_cast<double>(n_samp));
 }
 
 void MushrPfGeneralBackend::resample()
@@ -775,7 +679,7 @@ void MushrPfGeneralBackend::regional_step()
   std::fprintf(stderr, "[mesh_pf] mushr PF: regional global localization done (%zu particles)\n", particles_.size());
 }
 
-std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud, const OdomDelta & odom)
+std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud, const std::vector<OdomStep> & odom)
 {
   std::lock_guard<std::mutex> lock(mu_);
   if (!map_ || !initialized_ || particles_.empty() || cloud.points.empty()) {

@@ -1,12 +1,13 @@
-// cast MESH RAYS.bin OUT.bin: closest-hit t per ray (float, -1 = miss), Vulkan if available.
+// cast MESH RAYS.bin OUT.bin: closest-hit t per ray (float, -1 = miss), Vulkan RT.
 #include <cstdio>
 #include <fstream>
+#include <string>
 #include <vector>
-#include "composite_sensing/mesh_raycaster.hpp"
+#include "composite_sensing/vulkan_mesh_raycaster.hpp"
 using namespace composite_sensing;
 int main(int, char ** argv)
 {
-  auto m = create_mesh_raycaster(argv[1], "auto");
+  auto m = VulkanMeshRaycaster::create(std::string(argv[1]));
   for (int a = 2; argv[a] && argv[a + 1]; a += 2) {
     std::ifstream f(argv[a], std::ios::binary | std::ios::ate);
     const size_t n = f.tellg() / sizeof(Ray); f.seekg(0);

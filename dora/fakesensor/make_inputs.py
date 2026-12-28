@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Fake-sensor input set for mesh_pf (ROS node vs dora node), cut from a rosbag.
+"""Fake-sensor input set for mesh_pf, cut from a rosbag.
 
 usage: make_inputs.py BAG OUT.npz [--start-s 60] [--scans 150] [--points 1024] [--odom-margin-s 0.5]
 
 Writes:
   cloud_stamp_ns int64 [K]       lidar header stamps
-  cloud_pts      float32 [K,P,3] P finite points per scan, picked at evenly spaced indices (deterministic). P must equal
-                                 the node's micp_samples: then MicpLBackend uses every point and never draws from its
-                                 random_device-seeded RNG, so two runs (ROS or dora) give bitwise the same answer.
+  cloud_pts      float32 [K,P,3] P finite points per scan, picked at evenly spaced indices (deterministic)
   odom_stamp_ns  int64 [M], odom_pose float64 [M,7] (x y z qw qx qy qz)   /ekf/odometry in the window +- margin
   lidar_xyz float64 [3], lidar_xyzw float64 [4], lidar_frame str          base_link -> lidar from the bag's /tf_static
 Needs rosbags (no ROS install)."""
