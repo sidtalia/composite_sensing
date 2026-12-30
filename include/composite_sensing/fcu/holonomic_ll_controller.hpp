@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@
 #include "composite_sensing/fcu/low_level_controller.hpp"
 #include "composite_sensing/fcu/pid.hpp"
 #include "composite_sensing/fcu/safety.hpp"
+#include "composite_sensing/io.hpp"
 
 namespace composite_sensing::fcu
 {
@@ -124,7 +126,7 @@ private:
   bool odom_init_{false};
 
   rclcpp::Time last_tick_{0, 0, RCL_ROS_TIME};
-  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr auto_sub_;
+  std::shared_ptr<void> auto_sub_;
 };
 
 }  // namespace composite_sensing::fcu

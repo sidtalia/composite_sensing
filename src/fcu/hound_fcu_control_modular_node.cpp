@@ -101,8 +101,8 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
       *this, "lio_odometry", lio_odom_topic_, rclcpp::SensorDataQoS(),
       std::bind(&HoundFcuControlModularNode::lio_cb, this, std::placeholders::_1));
   }
-  play_tune_sub_ = create_subscription<std_msgs::msg::String>(
-    "~/play_tune", 10,
+  play_tune_sub_ = make_in<std_msgs::msg::String>(
+    *this, "play_tune", "~/play_tune", 10,
     std::bind(&HoundFcuControlModularNode::play_tune_cb, this, std::placeholders::_1));
 
   MavlinkBridge::Config bridge_cfg;
@@ -177,8 +177,8 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
         tf_broadcaster_->sendTransform(tf);
       },
       [this](const sensor_msgs::msg::NavSatFix & fix) {fused_gps_pub_->publish(fix);});
-    ekf_reset_sub_ = create_subscription<std_msgs::msg::Empty>(
-      ekf_reset_topic_, 1,
+    ekf_reset_sub_ = make_in<std_msgs::msg::Empty>(
+      *this, "ekf_reset", ekf_reset_topic_, 1,
       std::bind(&HoundFcuControlModularNode::ekf_reset_cb, this, std::placeholders::_1));
   }
 

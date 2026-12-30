@@ -370,9 +370,9 @@ void AckermannLlController::setup_subscriptions(rclcpp::Node & node)
 {
   const std::string cmd_topic = node.declare_parameter<std::string>(
     "ll.cmd_topic", "/hound_nav/cmd_ackermann");
-  auto_sub_ = node.create_subscription<ackermann_msgs::msg::AckermannDriveStamped>(
-    cmd_topic, rclcpp::SensorDataQoS(),
-    [this](const ackermann_msgs::msg::AckermannDriveStamped::SharedPtr msg) {
+  auto_sub_ = make_in<ackermann_msgs::msg::AckermannDriveStamped>(
+    node, "drive_command", cmd_topic, rclcpp::SensorDataQoS(),
+    [this](std::shared_ptr<ackermann_msgs::msg::AckermannDriveStamped> msg) {
       update_auto(
         static_cast<float>(msg->drive.steering_angle),
         static_cast<float>(msg->drive.speed));

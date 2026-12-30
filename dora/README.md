@@ -2,7 +2,7 @@
 
 Every node of this package works both ways. dora starts it: its inputs and outputs are dora messages. Anything else starts it: they are ROS topics, as before. `include/composite_sensing/io.hpp` decides, by the variable `DORA_NODE_CONFIG`.
 
-In dora the nodes still use rclcpp for parameters and logs, and three inputs still come from ROS because their senders are ROS nodes: the drive command, `ekf_reset` and `play_tune`.
+In dora the nodes still use rclcpp for parameters and logs, but nothing goes over ROS. On the robot, hound_core's `scripts/hound_dora` starts everything with the settings of the SSoT; this file is about the parts.
 
 ## Build
 
@@ -54,6 +54,12 @@ ros2 run composite_sensing dataflow.py config.json out/ && dora run out/dataflow
 - dora starts no node before all have connected, and a node that ends before that stops them all, the FCU node too. So every node connects first, and loads its model or opens its device after that. YOLOE and the mapper are started again when they crash; the others run on meanwhile.
 - `local_map` has no ROS form yet, so a planner that reads the ROS topic does not see this map.
 
+## Planner and operator
+
+`{"kind": "nav", "path": ".../src/hound_nav", "params": {the SSoT's nav block}}` starts hound_nav's four nodes: mission (waypoints to goal), manager (keeps the path), planner (IGHA*) and controller (MPPI). It needs an `fcu` and a `mapping` node. The controller's `drive_command` goes to the FCU node, which holds the car when no command comes, so a crash in these nodes stops the car.
+
+`{"kind": "commands", "path": ".../hound_core/scripts/dora_commands"}` passes on what an operator types: `ekf_reset`, `play_tune`, `map_clear`, `save_layer_cake`, `global_localization` (the particle filter) and `goal`.
+
 ## Raw data
 
 | Node | Output | What |
@@ -100,6 +106,11 @@ The format is that of `perception_models/dora_io.py` and hound_mapping: a one-el
 | `stereo_frame` | `left`, `right` u8[H,W], `left_lens`, `right_lens` f64[9] = fx fy cx cy k1 k2 p1 p2 k3, `left_to_right` f64[12] = rotation by columns, translation |
 | `mavlink` | `msgid`, `data` u8[N], one packet as on the wire. A replay adds `shift_ns` |
 | `tf`, `static_tf` | `transforms`: list of `parent`, `child`, `stamp_ns`, `pose` |
+| `f64_array`, `u8` | `data`: the control state (f64[N]), the GPS fix type (i64) |
+| `path` | `poses` f64[N,7], `latched`: a mission or a plan. In a GPS mission x, y, z are lat, lon, alt |
+| `drive_command` | `steering_angle` rad, `speed` m/s. For the holonomic base `twist_command`: `vx`, `vy`, `wz` |
+| `goal` | from the mission node: `id`, `pose` f64[3] = x y yaw in odom, empty = stop. From the operator: `action` = goal, cancel or mission, `pose`, `frame` |
+| `text`, `empty` | `text`: a tune. `empty`: the other commands |
 | `ros` | any other ROS message: `ros_type`, `latched`, `data` = its CDR bytes. Only ROS-aware readers understand it |
 
 Every node needs the input `tick` from a dora timer: without it dora ends a node whose inputs are closed or missing. `dataflow.py` adds it.

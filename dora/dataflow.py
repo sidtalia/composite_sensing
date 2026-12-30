@@ -6,6 +6,9 @@
 CONFIG.json:
   nodes   {id: {"kind": camera | lidar | fcu | nn_depth | mesh_pf, "params": {ROS parameters}, "name": ROS node name}}
           {id: {"kind": yoloe | mapping, "path": perception_models' scripts/dora_yoloe | hound_mapping_dora, "params": {its config}}}
+          {id: {"kind": nav, "path": hound_nav's checkout, "params": {its config}}}: four nodes, ID_mission (waypoints -> goal),
+          ID_manager, ID_planner, ID_controller; the drive command goes to the FCU node
+          {id: {"kind": commands, "path": hound_core's scripts/dora_commands}}: what an operator types, to the node it is for
   mounts  {child frame: {"parent", "xyz" (m), "rpy" (deg)}}: where the cameras sit; the lidar node knows its own mount
   bridge  true (default): every output also as its ROS topic (dora_ros_bridge)
   record  a new directory: the nodes send their raw sensor data and a record.py per node writes it there
@@ -34,7 +37,9 @@ KINDS = {  # executable, default ROS name, outputs
     "nn_depth": ("ess_depth_node", "ess_depth", ["health"]),
     "mesh_pf": ("mesh_pf_dora", "mesh_pf", ["mesh_pose", "map_odom", "status", "particles"]),
 }
-OTHER = {"yoloe": ["masks", "soft_maps", "mask_bits"], "mapping": ["local_map", "mask_map", "feature_map"]}  # other packages
+OTHER = {"yoloe": ["masks", "soft_maps", "mask_bits"], "mapping": ["local_map", "mask_map", "feature_map"],  # other packages
+         "nav": [], "commands": ["ekf_reset", "play_tune", "map_clear", "save_layer_cake", "goal",
+                                  "global_localization"]}
 NOT_ROS = {"ir", "color_raw", "depth_raw", "mavlink", "mavlink_tx", "status", "particles"}  # no ROS form
 # Raw data: {output: the node's input that takes it in a replay}, and the parameters that switch each side on.
 RAW = {"camera": {"ir": "raw_ir", "color_raw": "raw_color", "depth_raw": "raw_depth", "static_tf": "raw_static_tf"},
@@ -67,7 +72,12 @@ def build(cfg, out_dir, lib_dir):
         if n["kind"] not in KINDS and n["kind"] not in OTHER:
             raise ValueError(f"{i}: kind must be one of {[*KINDS, *OTHER]}")
     lidar, fcu, nn_depth, yoloe = one("lidar"), one("fcu"), one("nn_depth"), one("yoloe")
-    one("mapping")
+    mapping, nav, commands = one("mapping"), one("nav"), one("commands")
+    if nav and not (fcu and mapping):
+        raise ValueError("nav needs an fcu and a mapping node")
+
+    def command(name):
+        return {name: edge(commands, name)} if commands else {}
     cams = {n.get("params", {}).get("camera_name", "camera"): i for i, n in nodes.items() if n["kind"] == "camera"}
     mesh_pf = one("mesh_pf")
     vslam = [i for i, n in nodes.items() if n["kind"] == "camera" and n.get("params", {}).get("enable_vslam", True)]
@@ -94,13 +104,17 @@ def build(cfg, out_dir, lib_dir):
                 inputs["vslam_odometry"] = edge(vslam[0], "odometry")
             if lidar:
                 inputs.update(lio_odometry=edge(lidar, "odometry"), lidar_health=edge(lidar, "health"))
+            if nav:
+                inputs["drive_command"] = {"source": f"{nav}_controller/drive_command", "queue_size": 1}
+            inputs |= command("ekf_reset") | command("play_tune")
         elif kind == "lidar" and fcu:
             fused = params.get("fast_lio.gps_topic", "fused").endswith("fused")
             inputs["gps"] = edge(fcu, "gps_fused" if fused else "gps")
         elif kind == "mesh_pf":
             if not (lidar and fcu):
                 raise ValueError("mesh_pf needs a lidar and an fcu node")
-            inputs = {"tick": "dora/timer/millis/10", "lidar": edge(lidar, "lidar"), "odom": edge(fcu, "odometry")}
+            inputs = {"tick": "dora/timer/millis/10", "lidar": edge(lidar, "lidar"), "odom": edge(fcu, "odometry"),
+                      **command("global_localization")}
         if cfg.get("play"):
             for out, raw in RAW.get(kind, {}).items():
                 inputs[raw] = {"source": f"play/{i}_{out}", "queue_size": queue(out)}
@@ -136,9 +150,38 @@ def build(cfg, out_dir, lib_dir):
                 inputs["mask_bits"] = {"source": f"{yoloe}/mask_bits", "queue_size": 2}
             if mesh_pf:
                 inputs["map_odom"] = edge(mesh_pf, "map_odom")  # places the prior map and the no-go zones
+            inputs |= command("map_clear") | command("save_layer_cake")
             file = out_dir / f"{i}.yaml"
             file.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
             env = {"HOUND_MAPPING_CONFIG": str(file)}
+        elif n["kind"] == "nav":
+            file = out_dir / f"{i}.json"
+            file.write_text(json.dumps(params))
+
+            def newest(source):
+                return {"source": source, "queue_size": 1}
+
+            state = newest(f"{fcu}/control_state")
+            period = f"dora/timer/millis/{max(10, round(1000 / params.get('control_rate_hz', 20)))}"
+            slow = {"tick": "dora/timer/millis/100"}
+            mission = {"tick": "dora/timer/millis/50", "control_state": state, "gps": edge(fcu, "gps"),
+                       "gps_fix_type": edge(fcu, "gps_fix_type"), "mission_gps": edge(fcu, "mission_gps"), **command("goal")}
+            if mesh_pf:
+                mission["map_odom"] = edge(mesh_pf, "map_odom")
+            manager = {"tick": period, "control_state": state, "local_map": newest(f"{mapping}/local_map"),
+                       "goal": edge(f"{i}_mission", "goal"), "plan": newest(f"{i}_planner/plan")}
+            for part, script, inputs, outs in (
+                    ("mission", "noros/mission.py", mission, ["goal", "waypoints"]),
+                    ("manager", "noros/manager.py", manager, ["pdef", "map", "track", "path"]),
+                    ("planner", "planner_dora_node.py", {**slow, "pdef": newest(f"{i}_manager/pdef")}, ["plan"]),
+                    ("controller", "noros/controller.py",
+                     {**slow, "map": newest(f"{i}_manager/map"), "track": newest(f"{i}_manager/track")}, ["drive_command"])):
+                flow.append({"id": f"{i}_{part}", "path": f"{n['path']}/hound_nav/{script}",
+                             "env": {"HOUND_NAV_CONFIG": str(file)}, "inputs": inputs, "outputs": outs,
+                             "restart_policy": "on-failure"})  # the FCU node stops the car while no command comes
+            continue
+        elif n["kind"] == "commands":
+            inputs, env = dict(tick), {}
         else:
             continue
         flow.append({"id": i, "path": n["path"], "env": env, "inputs": inputs, "outputs": OTHER[n["kind"]],
@@ -147,7 +190,8 @@ def build(cfg, out_dir, lib_dir):
     if cfg.get("bridge", True):
         flow.append({"id": "ros_bridge", "path": str(lib_dir / "dora_ros_bridge"), "inputs": tick | {
             "mounts": edge("static_tf", "static_tf"),
-            **{f"{i}_{o}": edge(i, o) for i, outs in outputs.items() for o in outs if o not in NOT_ROS}}})
+            **{f"{i}_{o}": edge(i, o) for i, outs in outputs.items() for o in outs if o not in NOT_ROS},
+            **({"nav_path": edge(f"{nav}_manager", "path"), "nav_waypoints": edge(f"{nav}_mission", "waypoints")} if nav else {})}})
     if cfg.get("record"):
         for i, n in nodes.items():  # a process each: one Python process is too slow for all, and dora then drops silently
             if n["kind"] in RAW:

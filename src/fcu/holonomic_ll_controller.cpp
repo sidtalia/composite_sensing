@@ -287,9 +287,9 @@ void HolonomicLlController::setup_subscriptions(rclcpp::Node & node)
 {
   const std::string cmd_topic = node.declare_parameter<std::string>(
     "ll.cmd_topic", "/hound_nav/cmd_ackermann");
-  auto_sub_ = node.create_subscription<geometry_msgs::msg::Twist>(
-    cmd_topic, rclcpp::SensorDataQoS(),
-    [this, &node](const geometry_msgs::msg::Twist::SharedPtr msg) {
+  auto_sub_ = make_in<geometry_msgs::msg::Twist>(
+    node, "drive_command", cmd_topic, rclcpp::SensorDataQoS(),
+    [this, &node](std::shared_ptr<geometry_msgs::msg::Twist> msg) {
       update_auto_cmd_vel(
         static_cast<float>(msg->linear.x),
         static_cast<float>(msg->linear.y),

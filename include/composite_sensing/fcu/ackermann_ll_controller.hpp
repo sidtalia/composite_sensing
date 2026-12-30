@@ -149,7 +149,7 @@ private:
   float speed_proportional_{0.0f};
   float last_steering_rad_{0.0f};
 
-  rclcpp::Subscription<ackermann_msgs::msg::AckermannDriveStamped>::SharedPtr auto_sub_;
+  std::shared_ptr<void> auto_sub_;
   std::shared_ptr<void> health_sub_;
   Out<ackermann_msgs::msg::AckermannDriveStamped>::Ptr limits_pub_;
 };

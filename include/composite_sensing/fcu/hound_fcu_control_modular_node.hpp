@@ -163,8 +163,8 @@ private:
   Out<std_msgs::msg::UInt8MultiArray>::Ptr rtcm_pub_;
   std::shared_ptr<void> vision_sub_;
   std::shared_ptr<void> lio_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr play_tune_sub_;
-  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr ekf_reset_sub_;
+  std::shared_ptr<void> play_tune_sub_;
+  std::shared_ptr<void> ekf_reset_sub_;
   rclcpp::TimerBase::SharedPtr edge_timer_;
   rclcpp::TimerBase::SharedPtr hb_timer_;
   rclcpp::TimerBase::SharedPtr boot_timer_;

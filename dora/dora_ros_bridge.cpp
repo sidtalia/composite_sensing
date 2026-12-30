@@ -46,6 +46,14 @@ private:
       forward<sensor_msgs::msg::NavSatFix>(m, topic);
     } else if (m.type == "lidar_scan") {
       forward<sensor_msgs::msg::PointCloud2>(m, topic);
+    } else if (m.type == "f64_array") {
+      forward<std_msgs::msg::Float64MultiArray>(m, topic);
+    } else if (m.type == "u8") {
+      forward<std_msgs::msg::UInt8>(m, topic);
+    } else if (m.type == "path") {
+      nav_msgs::msg::Path p;
+      dora_decode(m, p);
+      publisher<nav_msgs::msg::Path>(topic, m.body.has("latched") && m.body["latched"].boolean())->publish(p);
     } else if (m.type == "camera_frame") {
       auto image = publisher<sensor_msgs::msg::Image>(topic);
       auto info = publisher<sensor_msgs::msg::CameraInfo>(b["info_topic"].str());
@@ -82,11 +90,11 @@ private:
   }
 
   template<class M>
-  std::shared_ptr<rclcpp::Publisher<M>> publisher(const std::string & topic)
+  std::shared_ptr<rclcpp::Publisher<M>> publisher(const std::string & topic, bool latched = false)
   {
     auto & pub = pubs_[topic];
     if (!pub) {
-      pub = create_publisher<M>(topic, 10);
+      pub = create_publisher<M>(topic, latched ? rclcpp::QoS(1).transient_local() : rclcpp::QoS(10));
     }
     return std::static_pointer_cast<rclcpp::Publisher<M>>(pub);
   }

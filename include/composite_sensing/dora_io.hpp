@@ -13,8 +13,11 @@
 #include <utility>
 #include <vector>
 
+#include <ackermann_msgs/msg/ackermann_drive_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/serialization.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -23,6 +26,10 @@
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/empty.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 
 #include "dora_msg.hpp"
 
@@ -312,6 +319,83 @@ inline void dora_decode(const dm::Message & m, sensor_msgs::msg::NavSatFix & msg
   msg.status.service = b.has("service") ? static_cast<uint16_t>(b["service"].i64()) : 0;
   read_f64s(b, "covariance", msg.position_covariance.data(), 9);
   msg.position_covariance_type = b.has("covariance_type") ? static_cast<uint8_t>(b["covariance_type"].i64()) : 0;
+}
+
+/** The FCU node's control state. The layout's labels are not sent. */
+inline dm::ArrPtr dora_encode(const std_msgs::msg::Float64MultiArray & m, const std::string & topic, bool)
+{
+  return dm::encode(
+    "f64_array", {{"topic", dm::arr_str(topic)},
+      {"data", arr_f64s(m.data.data(), static_cast<int64_t>(m.data.size()))}});
+}
+inline void dora_decode(const dm::Message & m, std_msgs::msg::Float64MultiArray & msg)
+{
+  expect(m, "f64_array");
+  msg.data.resize(m.body["data"].nd().count());
+  read_f64s(m.body, "data", msg.data.data(), msg.data.size());
+}
+
+inline dm::ArrPtr dora_encode(const std_msgs::msg::UInt8 & m, const std::string & topic, bool)
+{
+  return dm::encode("u8", {{"topic", dm::arr_str(topic)}, {"data", dm::arr_i64(m.data)}});
+}
+inline void dora_decode(const dm::Message & m, std_msgs::msg::UInt8 & msg)
+{
+  expect(m, "u8");
+  msg.data = static_cast<uint8_t>(m.body["data"].i64());
+}
+
+/** A mission: poses f64 [N,7]. The poses' own headers are not sent. */
+inline dm::ArrPtr dora_encode(const nav_msgs::msg::Path & m, const std::string & topic, bool latched)
+{
+  std::vector<double> v;
+  for (const auto & p : m.poses) {
+    const auto a = pose7(p.pose.position, p.pose.orientation);
+    v.insert(v.end(), a.begin(), a.end());
+  }
+  v.reserve(1);  // an empty path still needs an address
+  auto f = dora_head(m.header, topic);
+  f.push_back({"latched", dm::arr_bool(latched)});
+  f.push_back({"poses", dm::arr_nd(v.data(), v.size() * sizeof(double), {static_cast<int64_t>(m.poses.size()), 7}, "<f8")});
+  return dm::encode("path", f);
+}
+inline void dora_decode(const dm::Message & m, nav_msgs::msg::Path & msg)
+{
+  expect(m, "path");
+  dora_head(m.body, msg.header);
+  const dm::Nd a = m.body["poses"].nd();
+  if (a.dtype != "<f8" || a.shape.size() != 2 || a.shape[1] != 7) {
+    throw dm::Error("path: poses must be f64 [N,7]");
+  }
+  msg.poses.resize(static_cast<size_t>(a.shape[0]));
+  for (size_t i = 0; i < msg.poses.size(); ++i) {
+    std::array<double, 7> v{};
+    std::memcpy(v.data(), a.as<double>() + i * 7, sizeof(v));
+    msg.poses[i].header = msg.header;
+    pose7(v, msg.poses[i].pose.position, msg.poses[i].pose.orientation);
+  }
+}
+
+// Commands to the FCU node. Nothing in C++ sends them.
+inline void dora_decode(const dm::Message & m, ackermann_msgs::msg::AckermannDriveStamped & msg)
+{
+  expect(m, "drive_command");
+  dora_head(m.body, msg.header);
+  msg.drive.steering_angle = static_cast<float>(m.body["steering_angle"].f64());
+  msg.drive.speed = static_cast<float>(m.body["speed"].f64());
+}
+inline void dora_decode(const dm::Message & m, geometry_msgs::msg::Twist & msg)
+{
+  expect(m, "twist_command");
+  msg.linear.x = m.body["vx"].f64();
+  msg.linear.y = m.body["vy"].f64();
+  msg.angular.z = m.body["wz"].f64();
+}
+inline void dora_decode(const dm::Message & m, std_msgs::msg::Empty &) {expect(m, "empty");}
+inline void dora_decode(const dm::Message & m, std_msgs::msg::String & msg)
+{
+  expect(m, "text");
+  msg.data = m.body["text"].str();
 }
 
 /** Fields x, y, z, intensity and time (seconds after the stamp), all float32, as the lidar node writes them. */
