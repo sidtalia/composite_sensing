@@ -24,6 +24,10 @@
 namespace composite_sensing
 {
 
+/**
+ * Connects to dora on the first call. Every main() calls it before anything that can fail or take long: dora starts no
+ * node before all have connected, and a node that ends before that stops them all.
+ */
 inline bool started_by_dora()
 {
   static const bool yes = [] {
@@ -31,6 +35,10 @@ inline bool started_by_dora()
 #ifndef HAVE_DORA
       if (dora) {
         throw std::runtime_error("started by dora, but built without it: see 'dora' in the composite_sensing README");
+      }
+#else
+      if (dora) {
+        DoraIo::get();
       }
 #endif
       return dora;

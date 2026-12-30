@@ -202,7 +202,11 @@ public:
   bool wait_stereo(StereoFrame & out, int timeout_ms) override
   {
     std::unique_lock<std::mutex> lk(mu_);
-    if (!cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {return !ir_.empty();})) {
+    cv_.wait_for(  // without infrared the caller's loop runs at the pace of the color images
+      lk, std::chrono::milliseconds(timeout_ms), [this] {
+        return !ir_.empty() || (!caps_.stereo && !color_.next.empty());
+      });
+    if (ir_.empty()) {
       return false;
     }
     shown_ir_ = std::move(ir_.front());  // keeps the pixels alive until the next call

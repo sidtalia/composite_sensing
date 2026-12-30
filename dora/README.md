@@ -31,7 +31,26 @@ ros2 run composite_sensing dataflow.py config.json out/ && dora run out/dataflow
 - **Bridge to ROS** (temporary): on by default. `dora_ros_bridge` publishes every output on the topic it has without dora, and `/tf`. It converts images and clouds only while somebody subscribes.
 - **Record**: `"record": "/a/new/dir"`. One switch: the nodes send their raw data and `record.py` writes it.
 - **Replay**: `"play": {"path": "/a/recording"}`. One switch: the nodes read `play.py` instead of the sensors.
-- **An old ROS bag**: `from_ros_bag.py` turns its lidar, IMU and camera topics into a recording. The FCU node needs `/mavlink/from`, which only bags recorded with mavros have.
+- **An old ROS bag**: `from_ros_bag.py` turns its lidar, IMU and camera topics into a recording. The FCU node needs `/mavlink/from`, which only bags recorded with mavros have. Its EKF needs the IMU at 200 Hz, as the node asks of a real FCU: with the 50 Hz of a 2023 bag the pose ran away.
+
+## Perception and mapping
+
+`dataflow.py` also starts YOLOE (perception_models) and hound_mapping, and connects them. `params` is each node's own config:
+
+```json
+{"nodes": {"front": {"kind": "camera", "params": {"camera_name": "camera_front"}},
+           "lidar": {"kind": "lidar", "params": {}},
+           "fcu": {"kind": "fcu", "params": {}},
+           "yoloe": {"kind": "yoloe", "path": ".../perception_models/scripts/dora_yoloe", "params": {"outputs": ["mask_bits"]}},
+           "mapping": {"kind": "mapping", "path": ".../hound_mapping_dora", "params": {"use_mask_maps": true}}},
+ "mounts": {"camera_front_link": {"parent": "base_link", "xyz": [0.12, 0.05, 0.05], "rpy": [0.8, 1.5, 0.8]}}}
+```
+
+- **mounts**: in ROS the camera mounts come from `static_transform_publisher`. Here `static_tf.py` adds them to the transforms of the sensor nodes and sends all of them as one message, because the mapper has one input for them. Without its mount a camera's depth and masks do not get into the map.
+- The first camera leads: YOLOE runs when its image arrives, with the newest one of the others. Its engine is built for a fixed number of cameras.
+- The mapper's `use_lidar_motion_compensation` must stay off: the cloud is already deskewed.
+- dora starts no node before all have connected, and a node that ends before that stops them all, the FCU node too. So every node connects first, and loads its model or opens its device after that. YOLOE and the mapper are started again when they crash; the others run on meanwhile.
+- `local_map` has no ROS form yet, so a planner that reads the ROS topic does not see this map.
 
 ## Raw data
 

@@ -242,6 +242,7 @@ private:
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
+  composite_sensing::started_by_dora();
   auto node = std::make_shared<composite_sensing::EssDepthNode>();
   rclcpp::spin(node);
   rclcpp::shutdown();

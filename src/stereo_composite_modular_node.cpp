@@ -564,7 +564,9 @@ void StereoCompositeModularNode::capture_loop()
         }
 #endif
         const int phase = color_raw_count % color_stride;
-        const auto stamp = this->get_clock()->now();
+        // Live cameras give no usable stamp. A replay does.
+        const auto stamp = color_f.timestamp_ns > 0 ?
+          rclcpp::Time(color_f.timestamp_ns, RCL_ROS_TIME) : this->get_clock()->now();
         const int64_t t_ns = stamp.nanoseconds();
 
         if (color_is_follower && seek != SyncSeek::kLocked) {
@@ -1151,7 +1153,7 @@ void StereoCompositeModularNode::depth_worker()
     {
       std::unique_lock<std::mutex> lock(slot_.mu);
       slot_.cv_depth.wait_until(lock, next, [&] {
-        return !running_ || (slot_.has_stereo_for_depth && clock::now() >= next);
+        return !running_ || ((slot_.has_stereo_for_depth || infra_fps_ <= 0) && clock::now() >= next);
       });
       if (!running_) {
         break;
@@ -1166,10 +1168,10 @@ void StereoCompositeModularNode::depth_worker()
     rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
     {
       std::lock_guard<std::mutex> lock(slot_.mu);
-      if (!slot_.has_stereo_for_depth) {
+      if (!slot_.has_stereo_for_depth && infra_fps_ > 0) {
         continue;
       }
-      stamp = slot_.stereo_stamp;
+      stamp = slot_.has_stereo_for_depth ? slot_.stereo_stamp : this->get_clock()->now();
     }
 
     DepthFrame depth_f;
@@ -1180,6 +1182,9 @@ void StereoCompositeModularNode::depth_worker()
       continue;
     }
 
+    if (depth_f.timestamp_ns > 0) {
+      stamp = rclcpp::Time(depth_f.timestamp_ns, RCL_ROS_TIME);
+    }
     sensor_msgs::msg::Image img = to_image(depth_f, "16UC1", 2);
     img.header.stamp = stamp;
     img.header.frame_id = depth_optical_frame_;

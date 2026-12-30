@@ -5,11 +5,14 @@
 
 CONFIG.json:
   nodes   {id: {"kind": camera | lidar | fcu | nn_depth | mesh_pf, "params": {ROS parameters}, "name": ROS node name}}
+          {id: {"kind": yoloe | mapping, "path": perception_models' scripts/dora_yoloe | hound_mapping_dora, "params": {its config}}}
+  mounts  {child frame: {"parent", "xyz" (m), "rpy" (deg)}}: where the cameras sit; the lidar node knows its own mount
   bridge  true (default): every output also as its ROS topic (dora_ros_bridge)
   record  a new directory: the nodes send their raw sensor data and a record.py per node writes it there
   play    {"path": a recording, ...}: play.py feeds the nodes instead of the sensors (its docstring has the options)
-  extra   more dora nodes, copied as they are (e.g. hound_mapping, input lidar: <lidar id>/lidar)
-The nodes are connected by kind: the FCU node reads the lidar node and the camera with enable_vslam, and so on.
+  extra   more dora nodes, copied as they are
+The nodes are connected by kind: the FCU node reads the lidar node and the camera with enable_vslam, yoloe reads the color of
+all cameras, mapping reads the pose (of the first there is: FCU, lidar, cuVSLAM), clouds, depth and masks, and so on.
 """
 import json
 import sys
@@ -31,6 +34,7 @@ KINDS = {  # executable, default ROS name, outputs
     "nn_depth": ("ess_depth_node", "ess_depth", ["health"]),
     "mesh_pf": ("mesh_pf_dora", "mesh_pf", ["mesh_pose", "map_odom", "status", "particles"]),
 }
+OTHER = {"yoloe": ["masks", "soft_maps", "mask_bits"], "mapping": ["local_map", "mask_map", "feature_map"]}  # other packages
 NOT_ROS = {"ir", "color_raw", "depth_raw", "mavlink", "mavlink_tx", "status", "particles"}  # no ROS form
 # Raw data: {output: the node's input that takes it in a replay}, and the parameters that switch each side on.
 RAW = {"camera": {"ir": "raw_ir", "color_raw": "raw_color", "depth_raw": "raw_depth", "static_tf": "raw_static_tf"},
@@ -60,9 +64,11 @@ def build(cfg, out_dir, lib_dir):
         return {"source": f"{node}/{output}", "queue_size": queue(output, big)}
 
     for i, n in nodes.items():
-        if n["kind"] not in KINDS:
-            raise ValueError(f"{i}: kind must be one of {list(KINDS)}")
-    lidar, fcu = one("lidar"), one("fcu")
+        if n["kind"] not in KINDS and n["kind"] not in OTHER:
+            raise ValueError(f"{i}: kind must be one of {[*KINDS, *OTHER]}")
+    lidar, fcu, nn_depth, yoloe = one("lidar"), one("fcu"), one("nn_depth"), one("yoloe")
+    one("mapping")
+    cams = {n.get("params", {}).get("camera_name", "camera"): i for i, n in nodes.items() if n["kind"] == "camera"}
     one("mesh_pf")
     vslam = [i for i, n in nodes.items() if n["kind"] == "camera" and n.get("params", {}).get("enable_vslam", True)]
     if fcu and len(vslam) > 1:
@@ -70,6 +76,8 @@ def build(cfg, out_dir, lib_dir):
 
     for i, n in nodes.items():
         kind, params = n["kind"], dict(n.get("params", {}))
+        if kind in OTHER:
+            continue
         exe, name, outs = KINDS[kind]
         if kind == "nn_depth":
             outs = outs + [f"depth_{c}" for c in params["camera_names"]]
@@ -104,10 +112,39 @@ def build(cfg, out_dir, lib_dir):
         flow.append(node)
 
     tick = {"tick": "dora/timer/millis/100"}
+    tf_from = [i for i in outputs if "static_tf" in outputs[i]]
+    flow.append({"id": "static_tf", "path": str(HERE / "static_tf.py"), "env": {"MOUNTS": json.dumps(cfg.get("mounts", {}))},
+                 "inputs": tick | {f"{i}_static_tf": edge(i, "static_tf") for i in tf_from}, "outputs": ["static_tf"]})
+    for i, n in nodes.items():
+        params = dict(n.get("params", {}))
+        if n["kind"] == "yoloe":
+            inputs = {f"image_{c}": edge(node, "color", big=1) for c, node in cams.items()}
+            file = out_dir / f"{i}.json"
+            file.write_text(json.dumps(params | {"camera_inputs": list(inputs)}))
+            env = {"HOUND_SEG_CONFIG": str(file)}
+        elif n["kind"] == "mapping":
+            pose = fcu or lidar or next(iter(vslam), None)
+            if not pose:
+                raise ValueError("mapping needs the pose of an fcu or a lidar node, or of a camera with enable_vslam")
+            inputs = {"static_tf": edge("static_tf", "static_tf"), "odometry": edge(pose, "odometry")}
+            if lidar:
+                inputs["lidar"] = edge(lidar, "lidar")
+            for c, node in cams.items():
+                inputs[f"depth_{c}"] = edge(nn_depth, f"depth_{c}") if nn_depth else edge(node, "depth")
+            if yoloe:
+                inputs["mask_bits"] = {"source": f"{yoloe}/mask_bits", "queue_size": 2}
+            file = out_dir / f"{i}.yaml"
+            file.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
+            env = {"HOUND_MAPPING_CONFIG": str(file)}
+        else:
+            continue
+        flow.append({"id": i, "path": n["path"], "env": env, "inputs": inputs, "outputs": OTHER[n["kind"]],
+                     "restart_policy": "on-failure"})  # the sensor and FCU nodes run on without it
     raw = {f"{i}_{o}": edge(i, o, big=30) for i, n in nodes.items() for o in RAW.get(n["kind"], {})}
     if cfg.get("bridge", True):
         flow.append({"id": "ros_bridge", "path": str(lib_dir / "dora_ros_bridge"), "inputs": tick | {
-            f"{i}_{o}": edge(i, o) for i, outs in outputs.items() for o in outs if o not in NOT_ROS}})
+            "mounts": edge("static_tf", "static_tf"),
+            **{f"{i}_{o}": edge(i, o) for i, outs in outputs.items() for o in outs if o not in NOT_ROS}}})
     if cfg.get("record"):
         for i, n in nodes.items():  # a process each: one Python process is too slow for all, and dora then drops silently
             if n["kind"] in RAW:

@@ -1,3 +1,4 @@
+#include "composite_sensing/io.hpp"
 #include "composite_sensing/stereo_composite_modular_node.hpp"
 
 #include <cstdio>
@@ -9,6 +10,7 @@ int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
   try {
+    composite_sensing::started_by_dora();
     auto node = std::make_shared<composite_sensing::StereoCompositeModularNode>();
     rclcpp::spin(node);
   } catch (const std::exception & e) {
