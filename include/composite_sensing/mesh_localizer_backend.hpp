@@ -52,12 +52,8 @@ struct MushrPfParams
   int init_headings{4};
   double base_height_m{0.42};   // base_link above the ground (Hound, dbxle_2_0.xml)
   double init_max_slope_deg{30.0};
-  /** Global init: keep every up-facing surface down each column (all floors of a building), not only the first.
-   *  Off by default: hit normals are flipped to face the ray, so the ground inside a solid (closed) building block
-   *  would count too. Turn on for maps with hollow, multi-floor buildings. */
-  bool init_all_levels{false};
-  /** A surface below another one counts only with this much free space up to the surface above it (robot height;
-   *  also rejects slab undersides, whose only "space above" is the slab). */
+  /** Global init looks at every surface down each column; one below another counts only with this much free space up
+   *  to the surface above it (robot height; also rejects slab undersides, whose only "space above" is the slab). */
   double init_clearance_m{0.5};
   /** Kidnapped detection + regional global localization (in mushr_pf it only runs after a global localization). */
   bool kidnap_detect{false};

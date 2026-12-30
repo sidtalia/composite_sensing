@@ -29,6 +29,7 @@ struct HitPlane
   float nx{0.f};
   float ny{0.f};
   float nz{1.f};
+  uint32_t prim{0};  // triangle index (mesh order)
 };
 
 /** Particle pose for fused PF weighting: rows of [R | o], R = body rotation, o = lidar origin (map frame). */

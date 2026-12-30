@@ -454,11 +454,6 @@ struct PfPush
 
 VulkanMeshRaycaster::~VulkanMeshRaycaster() = default;
 
-std::unique_ptr<VulkanMeshRaycaster> VulkanMeshRaycaster::create(const std::string & mesh_path)
-{
-  return create(TriangleMesh::load(mesh_path));
-}
-
 std::unique_ptr<VulkanMeshRaycaster> VulkanMeshRaycaster::create(const TriangleMesh & mesh)
 {
   auto out = std::unique_ptr<VulkanMeshRaycaster>(new VulkanMeshRaycaster());
@@ -1064,6 +1059,7 @@ void VulkanMeshRaycaster::batchIntersectPlane(const Ray * rays, HitPlane * hits,
     }
     h.t = g.t;
     h.hit = 1;
+    h.prim = g.pad0;
     h.nx = nx;
     h.ny = ny;
     h.nz = nz;

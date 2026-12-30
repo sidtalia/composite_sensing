@@ -1,4 +1,5 @@
 #include "composite_sensing/assimp_mesh_load.hpp"
+#include "composite_sensing/vulkan_mesh_raycaster.hpp"
 
 #include <stdexcept>
 
@@ -42,6 +43,12 @@ TriangleMesh TriangleMesh::load(const std::string & path)
     throw std::runtime_error("TriangleMesh: no triangles in " + path);
   }
   return mesh;
+}
+
+// Here, not in vulkan_mesh_raycaster.cpp, so the raycaster builds without assimp (cast_rays.cpp).
+std::unique_ptr<VulkanMeshRaycaster> VulkanMeshRaycaster::create(const std::string & mesh_path)
+{
+  return create(TriangleMesh::load(mesh_path));
 }
 
 }  // namespace composite_sensing

@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -112,6 +114,19 @@ void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
     throw std::runtime_error("MushrPfGeneralBackend: mushr_range_res_m and max_ray_range_m must be > 0");
   }
   map_ = VulkanMeshRaycaster::create(cfg_.map_file);
+  // <map stem>.traversable: one byte per triangle (1 = the robot can stand on it), written by the map
+  // export (hound_mujoco unsplat_allen/eval/scene_to_pf.py: building floors + ground no solid part covers).
+  traversable_.clear();
+  const std::string tpath = cfg_.map_file.substr(0, cfg_.map_file.find_last_of('.')) + ".traversable";
+  if (std::ifstream tf{tpath, std::ios::binary}) {
+    traversable_.assign(std::istreambuf_iterator<char>(tf), {});
+    if (traversable_.size() != map_->triangle_count()) {
+      throw std::runtime_error(
+        "MushrPfGeneralBackend: " + tpath + " has " + std::to_string(traversable_.size()) + " entries, map has " +
+        std::to_string(map_->triangle_count()) + " triangles");
+    }
+    std::fprintf(stderr, "[mesh_pf] traversable labels: %s\n", tpath.c_str());
+  }
   build_table();
   permissible_.clear();
   regions_.clear();
@@ -125,9 +140,11 @@ void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
 
 void MushrPfGeneralBackend::compute_permissible()
 {
-  // mushr: permissible = free cells of the occupancy map. Here: down-cast a grid over init_bb; a cell is drivable
-  // where the first surface below init_bb's top faces up within mushr_init_max_slope_deg. Row-major (y outer, x inner)
-  // like np.where on the map.
+  // mushr: permissible = free cells of the occupancy map. Here: down-cast a grid over init_bb and keep every surface
+  // down each column (every floor, up to kMaxLevels): a hit is a drivable cell when it faces up within
+  // mushr_init_max_slope_deg, has init_clearance_m of free space up to the surface above it (hit normals face the ray,
+  // so a slab underside looks up-facing too: the slab above it fails the clearance), and its triangle is traversable
+  // (roofs, block bottoms, vegetation are not). Row-major (y outer, x inner) like np.where on the map.
   permissible_.clear();
   const auto & bb = cfg_.init_bb;
   const double g = std::max(1e-3, cfg_.mushr.init_grid_m);
@@ -136,10 +153,6 @@ void MushrPfGeneralBackend::compute_permissible()
   const float ztop = static_cast<float>(bb[5]);
   const float depth = static_cast<float>(bb[5] - bb[2]);
   const double min_nz = std::cos(cfg_.mushr.init_max_slope_deg * kPi / 180.0);
-  // init_all_levels: each column is cast again from just below its last hit (up to kMaxLevels surfaces), so every
-  // floor of a building gets cells, not only the roof. The first surface keeps the old rule; a lower one also needs
-  // init_clearance_m of free space up to the surface above it. Hit normals face the ray, so a slab underside also
-  // looks up-facing: the clearance rejects it (the space above it is the slab).
   constexpr int kMaxLevels = 32;
   constexpr float kStep = 0.02f;
   const size_t chunk = 1u << 18;
@@ -177,7 +190,8 @@ void MushrPfGeneralBackend::compute_permissible()
         }
         const float zh = rays[k].oz - h.t;
         const bool clear = level == 0 || (z_above[k] - zh) >= static_cast<float>(cfg_.mushr.init_clearance_m);
-        if (h.nz >= min_nz && clear) {
+        const bool trav = traversable_.empty() || traversable_[h.prim];
+        if (h.nz >= min_nz && clear && trav) {
           const Eigen::Vector3d nrm(h.nx, h.ny, h.nz);
           Cell c;
           c.p = Eigen::Vector3d(rays[k].ox, rays[k].oy, zh) + cfg_.mushr.base_height_m * nrm;
@@ -186,7 +200,7 @@ void MushrPfGeneralBackend::compute_permissible()
           below += level > 0;
         }
         const float left = rays[k].tmax - h.t - kStep;
-        if (!cfg_.mushr.init_all_levels || left <= 0.0f) {
+        if (left <= 0.0f) {
           continue;
         }
         rays[m] = rays[k];

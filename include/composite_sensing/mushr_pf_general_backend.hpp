@@ -33,8 +33,10 @@ namespace composite_sensing
  *    in range bins of mushr_range_res_m. A miss is a max-range expected return (range_libc semantics).
  *  - combine: weight = prod_rays p(r|d) ^ squash_eff (in log space; one GPU pass over particles x beams).
  *    The sensor update overwrites the weights (range_libc eval_sensor_model), then low-variance resampling every scan.
- *  - init: drivable cells (down-cast hits on up-facing faces) x mushr_init_headings, every k-th cell, as mushr's
- *    free-cell init. Optional kidnapped detection (moving mean of the mean weight) + regional global localization.
+ *  - init: drivable cells x mushr_init_headings, every k-th cell, as mushr's free-cell init. A cell is a down-cast
+ *    hit on any level (every floor) that faces up, has clearance to the surface above, and lies on a traversable
+ *    triangle (<map>.traversable, one byte per triangle; no file = every triangle).
+ *    Optional kidnapped detection (moving mean of the mean weight) + regional global localization.
  */
 class MushrPfGeneralBackend
 {
@@ -118,6 +120,7 @@ private:
   int bins_{0};
   int max_px_{0};
   std::vector<Cell> permissible_;
+  std::vector<uint8_t> traversable_;  // per triangle; empty = all
   mutable std::mutex mu_;
 
   bool initialized_{false};
