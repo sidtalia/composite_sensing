@@ -49,6 +49,7 @@ ros2 run composite_sensing dataflow.py config.json out/ && dora run out/dataflow
 - **mounts**: in ROS the camera mounts come from `static_transform_publisher`. Here `static_tf.py` adds them to the transforms of the sensor nodes and sends all of them as one message, because the mapper has one input for them. Without its mount a camera's depth and masks do not get into the map.
 - The first camera leads: YOLOE runs when its image arrives, with the newest one of the others. Its engine is built for a fixed number of cameras.
 - The mapper's `use_lidar_motion_compensation` must stay off: the cloud is already deskewed.
+- With a `mesh_pf` node its `map_odom` goes to the mapper too. It places the mapper's prior map and no-go zones, so these and the PF's mesh must be in one frame.
 - dora starts no node before all have connected, and a node that ends before that stops them all, the FCU node too. So every node connects first, and loads its model or opens its device after that. YOLOE and the mapper are started again when they crash; the others run on meanwhile.
 - `local_map` has no ROS form yet, so a planner that reads the ROS topic does not see this map.
 

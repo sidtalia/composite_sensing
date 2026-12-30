@@ -34,6 +34,8 @@ assert got["yoloe"] == {"image_camera_front": "f/color", "image_camera_left": "l
 assert seg["camera_inputs"] == ["image_camera_front", "image_camera_left"]
 assert {"f_static_tf", "l_static_tf", "lidar_static_tf"} < set(got["static_tf"])
 
+got, _ = inputs({**cams, "lidar": {"kind": "lidar"}, "fcu": {"kind": "fcu"}, "pf": {"kind": "mesh_pf"}, **ai})
+assert got["map"]["map_odom"] == "pf/map_odom"
 got, _ = inputs({**cams, "lidar": {"kind": "lidar"}, **ai})
 assert got["map"]["odometry"] == "lidar/odometry"
 got, _ = inputs({**cams, "nn": {"kind": "nn_depth", "params": {"camera_names": ["camera_front", "camera_left"]}}, **ai})

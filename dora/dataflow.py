@@ -69,7 +69,7 @@ def build(cfg, out_dir, lib_dir):
     lidar, fcu, nn_depth, yoloe = one("lidar"), one("fcu"), one("nn_depth"), one("yoloe")
     one("mapping")
     cams = {n.get("params", {}).get("camera_name", "camera"): i for i, n in nodes.items() if n["kind"] == "camera"}
-    one("mesh_pf")
+    mesh_pf = one("mesh_pf")
     vslam = [i for i, n in nodes.items() if n["kind"] == "camera" and n.get("params", {}).get("enable_vslam", True)]
     if fcu and len(vslam) > 1:
         raise ValueError(f"the FCU node takes cuVSLAM from one camera, but enable_vslam is on for {vslam}")
@@ -133,6 +133,8 @@ def build(cfg, out_dir, lib_dir):
                 inputs[f"depth_{c}"] = edge(nn_depth, f"depth_{c}") if nn_depth else edge(node, "depth")
             if yoloe:
                 inputs["mask_bits"] = {"source": f"{yoloe}/mask_bits", "queue_size": 2}
+            if mesh_pf:
+                inputs["map_odom"] = edge(mesh_pf, "map_odom")  # places the prior map and the no-go zones
             file = out_dir / f"{i}.yaml"
             file.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
             env = {"HOUND_MAPPING_CONFIG": str(file)}
