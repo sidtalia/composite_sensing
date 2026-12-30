@@ -117,7 +117,7 @@ target_link_libraries(stereo_composite_modular_node
 )
 target_compile_features(stereo_composite_modular_node PUBLIC cxx_std_17)
 
-# --- Lidar composite (SDK + static TF + in-process deskew) --------------------
+# --- Lidar composite (SDK + static TF + FAST-LIO) --------------------
 set(BUILD_LIDAR_MESH_COMPOSITE OFF)
 if(EXISTS "${UNITREE_SDK_LIB}")
   set(BUILD_LIDAR_MESH_COMPOSITE ON)
@@ -125,7 +125,6 @@ if(EXISTS "${UNITREE_SDK_LIB}")
   set(LIDAR_MESH_SRCS
     src/lidar_mesh_composite_main.cpp
     src/lidar_mesh_composite_node.cpp
-    src/cloud_deskew.cpp
     src/unilidar_lidar_device.cpp
   )
   if(HAVE_LIVOX_SDK)
@@ -182,6 +181,7 @@ if(EXISTS "${UNITREE_SDK_LIB}")
     geometry_msgs
     nav_msgs
     tf2
+    tf2_eigen
     tf2_ros
   )
   target_link_libraries(lidar_mesh_composite_node

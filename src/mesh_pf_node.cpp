@@ -261,7 +261,7 @@ void MeshPfNode::declare_params()
   localize_hz_ = declare_parameter<double>("localize_hz", 10.0);
   num_particles_ = declare_parameter<int>("num_particles", 1024);
   beam_samples_ = declare_parameter<int>("beam_samples", 1024);
-  max_ray_range_m_ = declare_parameter<double>("max_ray_range_m", 50.0);
+  max_ray_range_m_ = declare_parameter<double>("max_ray_range_m", kLidarRangeMaxM);
   global_init_on_start_ = declare_parameter<bool>("global_init_on_start", true);
   init_bb_ = {
     declare_parameter<double>("init_bb.xmin", -20.0),

@@ -71,7 +71,7 @@ private:
   double localize_hz_{10.0};
   int num_particles_{1024};
   int beam_samples_{1024};
-  double max_ray_range_m_{50.0};
+  double max_ray_range_m_{0.0};
   bool global_init_on_start_{true};
   std::array<double, 6> init_bb_{-20, -20, 0, 20, 20, 2};
   MushrPfParams mushr_{};

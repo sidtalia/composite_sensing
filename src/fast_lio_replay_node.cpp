@@ -26,7 +26,6 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
-#include "composite_sensing/cloud_deskew.hpp"
 #include "composite_sensing/fast_lio_odometry.hpp"
 #include "composite_sensing/lio_slam.hpp"
 #include "composite_sensing/lio_slam_ros.hpp"
@@ -40,7 +39,6 @@ using composite_sensing::FastLioOdometry;
 using composite_sensing::FastLioScan;
 using composite_sensing::LidarFrame;
 using composite_sensing::LidarImuSample;
-using composite_sensing::StampedOdomPose;
 
 Eigen::Isometry3d xyz_rpy_deg(
   const std::vector<double> & xyz, const std::vector<double> & rpy_deg)
@@ -65,6 +63,13 @@ bool has_field(const sensor_msgs::msg::PointCloud2 & msg, const char * name)
   }
   return false;
 }
+
+/** Stamped T_odom_base from an odometry topic. */
+struct StampedOdomPose
+{
+  int64_t stamp_ns{0};
+  Eigen::Isometry3d T_odom_base{Eigen::Isometry3d::Identity()};
+};
 
 bool pose_at(
   const std::deque<StampedOdomPose> & poses, int64_t stamp_ns,
@@ -332,9 +337,7 @@ private:
     const Eigen::Vector3d v_base = T_base_imu_.linear() * odom.vel_body;
     // ponytail: ignores the IMU-to-base lever arm in the pose covariance.
     // Upgrade is the adjoint of T_base_imu.inverse().
-    auto pose_cov = odom.pose_cov;
     auto twist_cov = odom.twist_cov;
-    composite_sensing::rotate_cov6(pose_cov, T_odom_lio_.linear());
     composite_sensing::rotate_cov6(twist_cov, T_base_imu_.linear());
 
     nav_msgs::msg::Odometry msg;
@@ -351,7 +354,7 @@ private:
     msg.twist.twist.linear.x = v_base.x();
     msg.twist.twist.linear.y = v_base.y();
     msg.twist.twist.linear.z = v_base.z();
-    msg.pose.covariance = pose_cov;
+    msg.pose.covariance = odom.pose_cov;
     msg.twist.covariance = twist_cov;
     odom_pub_->publish(msg);
     // Same scan in the loop-closed map: steps at loop closures.

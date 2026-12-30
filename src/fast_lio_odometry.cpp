@@ -27,6 +27,7 @@ namespace
 {
 
 constexpr double kG = 9.81;
+constexpr double kAccClip = 39.0;  // m/s^2, the Livox accelerometer stops at 4 g
 constexpr double kInitTime = 0.1;
 constexpr int kMaxIniCount = 10;
 constexpr int kNumMatch = 5;
@@ -137,6 +138,9 @@ public:
 
   void rotate_world(const Eigen::Matrix3d & R) { acc_s_last = R * acc_s_last; }
 
+  // Of the last scan, for lio_pos_sigma().
+  double clip_share{0};
+
   // false → scan consumed by init, no undistorted cloud.
   bool process(
     const std::vector<ImuSample> & imu,
@@ -233,6 +237,8 @@ private:
     Qn.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
 
     input_ikfom in;
+    int clipped = 0;
+    int used = 0;
     for (size_t i = 0; i + 1 < imu.size(); ++i) {
       const ImuSample & head = imu[i];
       const ImuSample & tail = imu[i + 1];
@@ -254,6 +260,8 @@ private:
       for (int k = 0; k < 3; ++k) {
         acc_s_last[k] += imu_state.grav[k];
       }
+      clipped += tail.acc.cwiseAbs().maxCoeff() > kAccClip;
+      ++used;
       ImuPose pose;
       pose.offset_time = tail.t - beg;
       pose.acc = acc_s_last;
@@ -264,6 +272,7 @@ private:
       poses.push_back(pose);
     }
 
+    clip_share = used ? static_cast<double>(clipped) / used : 0.0;
     const double note = end > imu.back().t ? 1.0 : -1.0;
     double dt_end = note * (end - imu.back().t);
     kf.predict(dt_end, Qn, in);
@@ -785,8 +794,11 @@ struct LioCore
     odom.vel_body = R_map_imu.transpose() * v3(state.vel);
     odom.gravity =
       T_odom_map.linear() * Eigen::Vector3d(state.grav[0], state.grav[1], state.grav[2]);
-    lio_pose_twist_cov(kf.get_P(), R_map_imu, odom.pose_cov, odom.twist_cov);
-    rotate_cov6(odom.pose_cov, T_odom_map.linear());
+    lio_twist_cov(kf.get_P(), R_map_imu, odom.twist_cov);
+    const double s = lio_pos_sigma(odom.vel_body.norm(), imu.clip_share);
+    for (size_t i = 0; i < 6; ++i) {
+      odom.pose_cov[i * 7] = i < 3 ? s * s : kLioRotSigma * kLioRotSigma;
+    }
     odom.valid = true;
     return odom;
   }

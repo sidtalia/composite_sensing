@@ -50,28 +50,85 @@ static int check_align()
   return 0;
 }
 
+// Upside-down, pitched IMU on a base with a 5 deg slope: the level frame must see that slope, no yaw, no offset.
+static int check_level()
+{
+  using Eigen::AngleAxisd;
+  using Eigen::Vector3d;
+  Eigen::Isometry3d T_base_imu = Eigen::Isometry3d::Identity();
+  T_base_imu.linear() =
+    (AngleAxisd(-0.24, Vector3d::UnitY()) * AngleAxisd(M_PI, Vector3d::UnitX())).toRotationMatrix();
+  T_base_imu.translation() = Vector3d(0.11, 0.02, 0.1);
+  Eigen::Isometry3d T_world_base = Eigen::Isometry3d::Identity();
+  T_world_base.linear() =
+    (AngleAxisd(2.0, Vector3d::UnitZ()) * AngleAxisd(0.0873, Vector3d::UnitY())).toRotationMatrix();
+  const Eigen::Isometry3d T_world_imu = T_world_base * T_base_imu;  // the LIO world is the first IMU frame
+  const Vector3d g = T_world_imu.linear().transpose() * Vector3d(0, 0, -9.81);
+  const Eigen::Isometry3d L =
+    composite_sensing::level_start(Eigen::Isometry3d::Identity(), g, T_base_imu);
+  const Eigen::Isometry3d T =
+    composite_sensing::lio_base_in_odom(L, Eigen::Isometry3d::Identity(), T_base_imu);
+  const Eigen::Matrix3d want = AngleAxisd(0.0873, Vector3d::UnitY()).toRotationMatrix();
+  if ((T.linear() - want).norm() > 1e-6 || T.translation().norm() > 1e-9) {
+    std::fprintf(stderr, "fast-lio level frame: wrong start pose\n");
+    return 1;
+  }
+  return 0;
+}
+
 static int check_cov()
 {
   Eigen::Matrix<double, 23, 23> P = Eigen::Matrix<double, 23, 23>::Zero();
-  P.block<3, 3>(0, 0).diagonal().setConstant(2.0);
-  P.block<3, 3>(3, 3) = Eigen::Vector3d(3.0, 0.0, 0.0).asDiagonal();
-  P(0, 3) = 0.5;
-  P(3, 0) = 0.5;
   P.block<3, 3>(12, 12) = Eigen::Vector3d(4.0, 0.0, 0.0).asDiagonal();
   const Eigen::Matrix3d R =
     Eigen::AngleAxisd(M_PI / 2.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  std::array<double, 36> pose{};
   std::array<double, 36> twist{};
-  composite_sensing::lio_pose_twist_cov(P, R, pose, twist);
+  composite_sensing::lio_twist_cov(P, R, twist);
   const bool ok =
-    std::fabs(pose[0] - 2.0) < 1e-9 &&
-    std::fabs(pose[28] - 3.0) < 1e-9 &&
-    std::fabs(pose[4] - 0.5) < 1e-9 &&
     std::fabs(twist[7] - 4.0) < 1e-9 &&
     std::fabs(twist[0]) < 1e-9 &&
     std::fabs(twist[35] - 1e3) < 1e-9;
   if (!ok) {
-    std::fprintf(stderr, "fast-lio cov: pose/twist blocks are in the wrong frame\n");
+    std::fprintf(stderr, "fast-lio cov: twist block is in the wrong frame\n");
+    return 1;
+  }
+  return 0;
+}
+
+// A still robot: sigma 0.05 m. One scan with half the IMU samples past 4 g, up and down in turn: the clip term.
+static int check_sigma()
+{
+  composite_sensing::FastLioOdometry lio(composite_sensing::FastLioConfig{});
+  double sigma[8] = {};
+  for (int s = 0; s < 8; ++s) {
+    const int64_t beg = 1000000000LL + s * 100000000LL;
+    std::vector<composite_sensing::LidarImuSample> imu(20);
+    for (int i = 0; i < 20; ++i) {
+      auto & m = imu[static_cast<size_t>(i)];
+      m.timestamp_ns = beg + i * 5000000LL;
+      m.az = 9.81f;
+      m.ax = s == 7 && i % 2 ? (i % 4 == 1 ? 40.f : -40.f) : 0.f;
+    }
+    composite_sensing::LidarFrame cloud;
+    cloud.timestamp_ns = beg;
+    for (int k = 0; k < 900; ++k) {
+      composite_sensing::LidarPoint q;
+      q.x = 5.f;
+      q.y = 0.2f * static_cast<float>(k / 30);
+      q.z = -3.f + 0.2f * static_cast<float>(k % 30);
+      q.time_offset_s = 0.0001f * static_cast<float>(k);
+      cloud.points.push_back(q);
+    }
+    auto out = lio.push_imu(imu);
+    for (auto & o : lio.push_cloud(cloud)) {
+      out.push_back(std::move(o));
+    }
+    for (const auto & o : out) {
+      sigma[s] = o.odom.valid ? std::sqrt(o.odom.pose_cov[0]) : 0.0;
+    }
+  }
+  if (std::fabs(sigma[6] - 0.05) > 2e-3 || sigma[7] < 0.08 || sigma[7] > 0.1) {
+    std::fprintf(stderr, "fast-lio sigma: still %.4f m, clipping %.4f m\n", sigma[6], sigma[7]);
     return 1;
   }
   return 0;
@@ -591,7 +648,13 @@ int main()
   if (const int rc = check_align()) {
     return rc;
   }
+  if (const int rc = check_level()) {
+    return rc;
+  }
   if (const int rc = check_cov()) {
+    return rc;
+  }
+  if (const int rc = check_sigma()) {
     return rc;
   }
   if (const int rc = check_point_noise()) {

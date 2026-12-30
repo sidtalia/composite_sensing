@@ -9,8 +9,8 @@
 
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2/LinearMath/Quaternion.h>
+#include <tf2_eigen/tf2_eigen.hpp>
 
-#include "composite_sensing/unilidar_lidar_device.hpp"
 #if defined(HOUND_HAVE_LIVOX_SDK) && HOUND_HAVE_LIVOX_SDK
 #include "composite_sensing/livox_lidar_device.hpp"
 #endif
@@ -36,14 +36,6 @@ void rpy_deg_to_quat(
   qw = q.w();
 }
 
-DeskewReference parse_deskew_reference(const std::string & s)
-{
-  if (s == "start" || s == "Start" || s == "START") {
-    return DeskewReference::Start;
-  }
-  return DeskewReference::End;
-}
-
 }  // namespace
 
 LidarMeshCompositeNode::LidarMeshCompositeNode(const rclcpp::NodeOptions & options)
@@ -66,7 +58,7 @@ LidarMeshCompositeNode::~LidarMeshCompositeNode()
 
 void LidarMeshCompositeNode::declare_params()
 {
-  lidar_backend_ = declare_parameter<std::string>("lidar_backend", "unitree");
+  lidar_backend_ = declare_parameter<std::string>("lidar_backend", "livox");
   port_ = declare_parameter<std::string>("port", "/dev/ttyUSB0");
   lidar_ip_ = declare_parameter<std::string>("lidar_ip", "");
   local_ip_ = declare_parameter<std::string>("local_ip", "");
@@ -93,11 +85,10 @@ void LidarMeshCompositeNode::declare_params()
     q_w_ = declare_parameter<double>("quat.w", 1.0);
   }
   range_min_ = static_cast<float>(declare_parameter<double>("range_min", 0.4));
-  range_max_ = static_cast<float>(declare_parameter<double>("range_max", 50.0));
+  range_max_ = static_cast<float>(declare_parameter<double>("range_max", kLidarRangeMaxM));
   cloud_scan_num_ = declare_parameter<int>("cloud_scan_num", 18);
   publish_cloud_ = declare_parameter<bool>("publish_cloud", true);
   cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/unilidar/cloud");
-  enable_imu_ = declare_parameter<bool>("enable_imu", false);
   imu_frame_ = declare_parameter<std::string>("imu_frame", "livox_imu");
   imu_topic_ = declare_parameter<std::string>("imu_topic", "/livox/imu");
   imu_x_ = declare_parameter<double>("imu_xyz.x", 0.011);
@@ -120,33 +111,14 @@ void LidarMeshCompositeNode::declare_params()
   cloud_stale_warn_s_ = declare_parameter<double>("cloud_stale_warn_s", 5.0);
   status_log_period_s_ = declare_parameter<double>("status_log_period_s", 60.0);
 
+  // FAST-LIO deskews to the scan end. false: the cloud is already deskewed (a recorded /livox/cloud).
   deskew_enable_ = declare_parameter<bool>("deskew.enable", true);
-  deskew_motion_frame_ = declare_parameter<std::string>("deskew.motion_frame", "odom");
-  // Legacy alias: target_frame used to mean motion parent (and wrongly output frame).
-  {
-    const std::string legacy = declare_parameter<std::string>(
-      "deskew.target_frame", "");
-    if (!legacy.empty() && legacy != lidar_frame_) {
-      deskew_motion_frame_ = legacy;
-      RCLCPP_WARN(
-        get_logger(),
-        "deskew.target_frame is deprecated; use deskew.motion_frame (got %s)",
-        legacy.c_str());
-    }
-  }
-  deskew_reference_ = parse_deskew_reference(
-    declare_parameter<std::string>("deskew.reference", "end"));
-  deskew_odom_topic_ = declare_parameter<std::string>(
-    "deskew.odom_topic", "/ekf/odometry");
-  deskew_warn_ms_ = declare_parameter<double>("deskew.warn_ms", 40.0);
-  deskew_pose_buffer_s_ = declare_parameter<double>("deskew.pose_buffer_s", 1.0);
   {
     const double wire_ms = std::max(
       0.0, declare_parameter<double>("deskew.wire_latency_ms", 20.0));
     deskew_wire_latency_ns_ =
       static_cast<int64_t>(std::llround(wire_ms * 1e6));
   }
-  deskew_backend_ = declare_parameter<std::string>("deskew.backend", "odom");
   fast_lio_odom_topic_ = declare_parameter<std::string>(
     "fast_lio.odom_topic", "/lidar_inertial/odom");
   fast_lio_odom_frame_ = declare_parameter<std::string>(
@@ -163,7 +135,8 @@ void LidarMeshCompositeNode::declare_params()
 void LidarMeshCompositeNode::start_pipeline()
 {
   if (lidar_backend_ == "unitree") {
-    lidar_ = std::make_unique<UnilidarLidarDevice>();
+    throw std::runtime_error(
+      "lidar_backend=unitree: FAST-LIO needs the lidar's IMU and UnilidarLidarDevice does not read it");
   } else if (lidar_backend_ == "livox") {
 #if defined(HOUND_HAVE_LIVOX_SDK) && HOUND_HAVE_LIVOX_SDK
     auto livox = std::make_unique<LivoxLidarDevice>();
@@ -197,22 +170,13 @@ void LidarMeshCompositeNode::start_pipeline()
   lcfg.config_path = config_path_;
   lcfg.frame_time_ms = frame_time_ms_;
   lcfg.temp_query_period_s = temp_query_period_s_;
-  lcfg.enable_imu = enable_imu_;
+  lcfg.enable_imu = true;  // FAST-LIO needs it
   lidar_->open(lcfg);
 
   static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
   publish_static_lidar_tf();
 
-  if (deskew_enable_ && deskew_backend_ != "fast_lio") {
-    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-      deskew_odom_topic_, rclcpp::SensorDataQoS(),
-      std::bind(&LidarMeshCompositeNode::on_odom, this, std::placeholders::_1));
-  }
-  if (deskew_backend_ == "fast_lio") {
-    if (!enable_imu_) {
-      throw std::runtime_error(
-        "deskew.backend=fast_lio requires enable_imu (Livox IMU)");
-    }
+  {
     FastLioConfig lio_cfg;
     Eigen::Isometry3d T_lidar_imu = Eigen::Isometry3d::Identity();
     T_lidar_imu.translation() = Eigen::Vector3d(imu_x_, imu_y_, imu_z_);
@@ -221,6 +185,7 @@ void LidarMeshCompositeNode::start_pipeline()
       .normalized()
       .toRotationMatrix();
     const Eigen::Isometry3d T_imu_lidar = T_lidar_imu.inverse();
+    T_base_imu_ = T_base_lidar_ * T_lidar_imu;
     lio_cfg.lidar_T_wrt_imu = T_imu_lidar.translation();
     lio_cfg.lidar_R_wrt_imu = T_imu_lidar.linear();
     lio_cfg.deskew = deskew_enable_;
@@ -265,7 +230,7 @@ void LidarMeshCompositeNode::start_pipeline()
     raw_cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
       raw_cloud_topic_, 2);
   }
-  if (enable_imu_ && !imu_topic_.empty()) {
+  if (!imu_topic_.empty()) {
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>(
       imu_topic_, rclcpp::SensorDataQoS());
   }
@@ -284,14 +249,14 @@ void LidarMeshCompositeNode::start_pipeline()
   RCLCPP_INFO(
     get_logger(),
     "lidar_mesh_composite up: backend=%s lidar_ip=%s cloud=%s imu=%s deskew=%s "
-    "odom=%s motion_frame=%s wire_latency_ms=%.1f (output=%s)",
+    "odom=%s (%s) wire_latency_ms=%.1f (output=%s)",
     lidar_backend_.c_str(),
     lidar_ip_.empty() ? "(n/a)" : lidar_ip_.c_str(),
     cloud_topic_.c_str(),
-    enable_imu_ ? imu_topic_.c_str() : "off",
-    fast_lio_ ? "fast_lio" : (deskew_enable_ ? "odom" : "off"),
-    fast_lio_ ? fast_lio_odom_topic_.c_str() : deskew_odom_topic_.c_str(),
-    fast_lio_ ? fast_lio_odom_frame_.c_str() : deskew_motion_frame_.c_str(),
+    imu_topic_.c_str(),
+    deskew_enable_ ? "fast_lio" : "off (cloud already deskewed)",
+    fast_lio_odom_topic_.c_str(),
+    fast_lio_odom_frame_.c_str(),
     static_cast<double>(deskew_wire_latency_ns_) * 1e-6,
     lidar_frame_.c_str());
 }
@@ -312,7 +277,7 @@ void LidarMeshCompositeNode::publish_static_lidar_tf()
   tf.transform.rotation.w = q_w_;
   tfs.push_back(tf);
 
-  if (enable_imu_ && imu_frame_ != lidar_frame_) {
+  if (imu_frame_ != lidar_frame_) {
     geometry_msgs::msg::TransformStamped imu_tf;
     imu_tf.header.stamp = tf.header.stamp;
     imu_tf.header.frame_id = lidar_frame_;
@@ -331,9 +296,6 @@ void LidarMeshCompositeNode::publish_static_lidar_tf()
 
 void LidarMeshCompositeNode::publish_imu()
 {
-  if (!lidar_ || !imu_pub_) {
-    return;
-  }
   std::vector<LidarImuSample> samples;
   lidar_->drain_imu(samples);
   for (const auto & s : samples) {
@@ -348,11 +310,11 @@ void LidarMeshCompositeNode::publish_imu()
     msg.linear_acceleration.x = s.ax;
     msg.linear_acceleration.y = s.ay;
     msg.linear_acceleration.z = s.az;
-    imu_pub_->publish(msg);
+    if (imu_pub_) {
+      imu_pub_->publish(msg);
+    }
   }
-  if (fast_lio_) {
-    emit_lio(fast_lio_->push_imu(samples));
-  }
+  emit_lio(fast_lio_->push_imu(samples));
 }
 
 void LidarMeshCompositeNode::publish_cloud(
@@ -457,8 +419,7 @@ void LidarMeshCompositeNode::capture_loop()
 
     LidarFrame cloud;
     publish_imu();
-    const int wait_ms = enable_imu_ ? 20 : 200;
-    if (!lidar_->wait_cloud(cloud, wait_ms)) {
+    if (!lidar_->wait_cloud(cloud, 20)) {  // ms: the IMU queue is drained between waits
       publish_imu();
       publish_temperatures();
       if (cloud_stale_warn_s_ > 0.0 &&
@@ -489,70 +450,20 @@ void LidarMeshCompositeNode::capture_loop()
       publish_imu();
       publish_temperatures();
 
-      if (fast_lio_) {
-        if (publish_raw_cloud_ && raw_cloud_pub_) {
-          publish_cloud(cloud, raw_cloud_pub_);
-        }
-        const auto scans = fast_lio_->push_cloud(cloud);
-        if (scans.empty() && !fast_lio_->initialized()) {
-          RCLCPP_INFO_THROTTLE(
-            get_logger(), *get_clock(), 2000, "fast-lio initializing");
-        } else if (scans.empty() && fast_lio_->pending_scans() > 0) {
-          RCLCPP_WARN_THROTTLE(
-            get_logger(), *get_clock(), 2000,
-            "fast-lio waiting on imu (%zu scans)", fast_lio_->pending_scans());
-        }
-        emit_lio(scans);
-      } else {
-        // Header is host receive (flush ≈ scan end, minus intra-scan span).
-        // Subtract wire/SDK latency so stamp is photon time; deskew window
-        // then sits in the past of EKF odom instead of at host now.
-        if (deskew_wire_latency_ns_ > 0 &&
-          cloud.timestamp_ns > deskew_wire_latency_ns_)
-        {
-          cloud.timestamp_ns -= deskew_wire_latency_ns_;
-        }
-        if (publish_raw_cloud_ && raw_cloud_pub_) {
-          publish_cloud(cloud, raw_cloud_pub_);
-        }
-        LidarFrame out = cloud;
-        if (deskew_enable_) {
-          double max_off = 0.0;
-          for (const auto & p : cloud.points) {
-            if (std::isfinite(p.time_offset_s)) {
-              max_off = std::max(max_off, static_cast<double>(p.time_offset_s));
-            }
-          }
-          const int64_t end_ns =
-            cloud.timestamp_ns +
-            static_cast<int64_t>(std::llround(max_off * 1e9));
-          const auto poses = snapshot_odom_poses(cloud.timestamp_ns, end_ns);
-          const DeskewResult dr = deskew_lidar_frame(
-            out, T_base_lidar_, poses, deskew_reference_);
-          if (dr.ok) {
-            if (dr.elapsed_ms >= deskew_warn_ms_) {
-              RCLCPP_WARN(
-                get_logger(), "deskew took %.2f ms (warn threshold %.1f)",
-                dr.elapsed_ms, deskew_warn_ms_);
-            }
-            RCLCPP_INFO_THROTTLE(
-              get_logger(), *get_clock(), 5000,
-              "deskew wall time: %.2f ms poses=%zu",
-              dr.elapsed_ms, poses.size());
-          } else {
-            RCLCPP_WARN_THROTTLE(
-              get_logger(), *get_clock(), 2000,
-              "deskew skipped (%.2f ms): %s — publishing raw",
-              dr.elapsed_ms, dr.error.c_str());
-            out = cloud;
-          }
-        }
-        if (publish_cloud_) {
-          publish_cloud(out, cloud_pub_);
-          ++clouds_published_;
-          points_published_ += out.points.size();
-        }
+      // The driver stamps with the receive time, and clouds arrive this much later than IMU packets (bags of
+      // 2026-08-30). Without it the scan is late against the IMU and every reader of the cloud.
+      cloud.timestamp_ns -= deskew_wire_latency_ns_;
+      publish_cloud(cloud, raw_cloud_pub_);
+      const auto scans = fast_lio_->push_cloud(cloud);
+      if (scans.empty() && !fast_lio_->initialized()) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 2000, "fast-lio initializing: no deskewed cloud yet");
+      } else if (scans.empty() && fast_lio_->pending_scans() > 0) {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "fast-lio waiting on imu (%zu scans)", fast_lio_->pending_scans());
       }
+      emit_lio(scans);
     }
 
     if (status_log_period_s_ > 0.0 &&
@@ -594,44 +505,37 @@ void LidarMeshCompositeNode::emit_lio(const std::vector<FastLioScan> & scans)
     if (slam_ && scan.odom.valid) {
       slam_->push(scan);
     }
-    if (!scan.odom.valid || !lio_odom_pub_) {
+    if (!scan.odom.valid) {
       continue;
+    }
+    const Eigen::Isometry3d T_lio = iso_pose(scan.odom.position, scan.odom.orientation);
+    if (!lio_announced_) {
+      T_level_lio_ = level_start(T_lio, scan.odom.gravity, T_base_imu_);
     }
     nav_msgs::msg::Odometry msg;
     msg.header.stamp = rclcpp::Time(scan.odom.stamp_ns);
     msg.header.frame_id = fast_lio_odom_frame_;
-    msg.child_frame_id = imu_frame_;
-    msg.pose.pose.position.x = scan.odom.position.x();
-    msg.pose.pose.position.y = scan.odom.position.y();
-    msg.pose.pose.position.z = scan.odom.position.z();
-    msg.pose.pose.orientation.x = scan.odom.orientation.x();
-    msg.pose.pose.orientation.y = scan.odom.orientation.y();
-    msg.pose.pose.orientation.z = scan.odom.orientation.z();
-    msg.pose.pose.orientation.w = scan.odom.orientation.w();
-    msg.twist.twist.linear.x = scan.odom.vel_body.x();
-    msg.twist.twist.linear.y = scan.odom.vel_body.y();
-    msg.twist.twist.linear.z = scan.odom.vel_body.z();
+    msg.child_frame_id = base_frame_;
+    msg.pose.pose = tf2::toMsg(lio_base_in_odom(T_level_lio_, T_lio, T_base_imu_));
+    // The IMU's velocity in base_link axes (no lever arm).
+    const Eigen::Vector3d v = T_base_imu_.linear() * scan.odom.vel_body;
+    msg.twist.twist.linear.x = v.x();
+    msg.twist.twist.linear.y = v.y();
+    msg.twist.twist.linear.z = v.z();
     msg.pose.covariance = scan.odom.pose_cov;
     msg.twist.covariance = scan.odom.twist_cov;
+    rotate_cov6(msg.twist.covariance, T_base_imu_.linear());
     lio_odom_pub_->publish(msg);
     // Same scan in the loop-closed map: steps at loop closures.
-    const Eigen::Isometry3d & T_slam = scan.odom.T_map_imu;
-    const Eigen::Quaterniond q_slam(T_slam.rotation());
-    msg.pose.pose.position.x = T_slam.translation().x();
-    msg.pose.pose.position.y = T_slam.translation().y();
-    msg.pose.pose.position.z = T_slam.translation().z();
-    msg.pose.pose.orientation.x = q_slam.x();
-    msg.pose.pose.orientation.y = q_slam.y();
-    msg.pose.pose.orientation.z = q_slam.z();
-    msg.pose.pose.orientation.w = q_slam.w();
-    msg.pose.covariance[0] = -1.0;  // unknown: pose_cov is FAST-LIO's
+    msg.pose.pose = tf2::toMsg(lio_base_in_odom(T_level_lio_, scan.odom.T_map_imu, T_base_imu_));
+    msg.pose.covariance[0] = -1.0;  // unknown: pose_cov is for the smooth pose
     slam_odom_pub_->publish(msg);
     publish_slam_path();
     if (!lio_announced_) {
       RCLCPP_INFO(
         get_logger(), "fast-lio odom on %s (%s → %s)",
         fast_lio_odom_topic_.c_str(), fast_lio_odom_frame_.c_str(),
-        imu_frame_.c_str());
+        base_frame_.c_str());
       lio_announced_ = true;
     }
   }
@@ -655,14 +559,7 @@ void LidarMeshCompositeNode::publish_slam_path()
     geometry_msgs::msg::PoseStamped ps;
     ps.header = path.header;
     ps.header.stamp = rclcpp::Time(sp.stamp_ns);  // each keyframe's own time (the path header is the newest)
-    const Eigen::Quaterniond q(sp.T_world_imu.rotation());
-    ps.pose.position.x = sp.T_world_imu.translation().x();
-    ps.pose.position.y = sp.T_world_imu.translation().y();
-    ps.pose.position.z = sp.T_world_imu.translation().z();
-    ps.pose.orientation.x = q.x();
-    ps.pose.orientation.y = q.y();
-    ps.pose.orientation.z = q.z();
-    ps.pose.orientation.w = q.w();
+    ps.pose = tf2::toMsg(lio_base_in_odom(T_level_lio_, sp.T_world_imu, T_base_imu_));
     path.poses.push_back(ps);
   }
   slam_path_pub_->publish(path);
@@ -673,74 +570,6 @@ void LidarMeshCompositeNode::publish_slam_path()
       fast_lio_odom_frame_.c_str());
     slam_announced_ = true;
   }
-}
-
-void LidarMeshCompositeNode::on_odom(
-  const nav_msgs::msg::Odometry::SharedPtr msg)
-{
-  if (!msg) {
-    return;
-  }
-  const std::string & parent = msg->header.frame_id;
-  const std::string & child = msg->child_frame_id;
-  if (parent != deskew_motion_frame_ || child != base_frame_) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 5000,
-      "deskew odom frames %s→%s (expected %s→%s); using pose anyway",
-      parent.c_str(), child.c_str(),
-      deskew_motion_frame_.c_str(), base_frame_.c_str());
-  }
-
-  StampedOdomPose sample;
-  sample.stamp_ns = rclcpp::Time(msg->header.stamp).nanoseconds();
-  if (sample.stamp_ns <= 0) {
-    return;
-  }
-  const auto & p = msg->pose.pose;
-  sample.T_odom_base = Eigen::Isometry3d::Identity();
-  sample.T_odom_base.translation() =
-    Eigen::Vector3d(p.position.x, p.position.y, p.position.z);
-  sample.T_odom_base.linear() =
-    Eigen::Quaterniond(
-      p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z)
-      .normalized()
-      .toRotationMatrix();
-
-  const int64_t keep_ns =
-    sample.stamp_ns -
-    static_cast<int64_t>(std::llround(deskew_pose_buffer_s_ * 1e9));
-  std::lock_guard<std::mutex> lock(odom_mu_);
-  if (!odom_poses_.empty() && sample.stamp_ns < odom_poses_.back().stamp_ns) {
-    return;
-  }
-  odom_poses_.push_back(std::move(sample));
-  while (!odom_poses_.empty() && odom_poses_.front().stamp_ns < keep_ns) {
-    odom_poses_.pop_front();
-  }
-}
-
-std::vector<StampedOdomPose> LidarMeshCompositeNode::snapshot_odom_poses(
-  int64_t start_ns, int64_t end_ns)
-{
-  std::lock_guard<std::mutex> lock(odom_mu_);
-  if (odom_poses_.empty()) {
-    return {};
-  }
-  // One sample on each side of [start_ns, end_ns] when available.
-  auto lo = std::lower_bound(
-    odom_poses_.begin(), odom_poses_.end(), start_ns,
-    [](const StampedOdomPose & p, int64_t t) { return p.stamp_ns < t; });
-  auto hi = std::upper_bound(
-    odom_poses_.begin(), odom_poses_.end(), end_ns,
-    [](int64_t t, const StampedOdomPose & p) { return t < p.stamp_ns; });
-  if (lo != odom_poses_.begin()) {
-    --lo;
-  }
-  if (hi != odom_poses_.end()) {
-    ++hi;  // include one sample after scan end
-  }
-  std::vector<StampedOdomPose> out(lo, hi);
-  return out;
 }
 
 }  // namespace composite_sensing

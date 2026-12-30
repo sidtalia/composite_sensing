@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <deque>
 #include <memory>
 #include <random>
@@ -27,8 +28,8 @@ struct FastLioOdom
   Eigen::Vector3d vel_body{Eigen::Vector3d::Zero()};
   /// Estimated gravity in the LIO world (the first IMU frame, so not z-down in general).
   Eigen::Vector3d gravity{0.0, 0.0, -9.81};
-  /// Pose covariance in the LIO world, row-major [x, y, z, rx, ry, rz].
-  /// Rotation error is rotated out of the IMU frame into that world.
+  /// Pose covariance, row-major [x, y, z, rx, ry, rz], the same in every frame: lio_pos_sigma() and
+  /// kLioRotSigma, not the filter's own P, which stays at 3-5 mm while the path drifts.
   std::array<double, 36> pose_cov{};
   /// Twist covariance in the IMU frame, row-major [vx, vy, vz, wx, wy, wz].
   /// Linear block is the velocity state. Angular rate is not a state; that
@@ -156,29 +157,31 @@ inline void write_cov_block(
   }
 }
 
+constexpr double kLioRotSigma = 0.05;  // rad
+
 /**
- * P is the 23-dof error state: position (world), rotation (IMU), then
- * extrinsics, velocity (world) at index 12. Pose cov matches a header frame
- * equal to the LIO world. Twist linear cov matches the published body velocity.
+ * 1 sigma of one FAST-LIO position as an EKF measurement, metres. It grows with speed and with the share
+ * of IMU samples at the +-4 g limit. No acceleration term: the EKF adds its own (0.02 * accNavMag). Fitted
+ * on three bags against the mesh particle filter. The speed term also keeps the EKF's jump gate open: at
+ * 10 Hz that gate rejects a sigma below 0.0058 * speed.
+ */
+inline double lio_pos_sigma(double speed, double clip_share)
+{
+  return std::sqrt(0.05 * 0.05 + std::pow(0.01 * speed, 2) + 0.1 * 0.1 * clip_share);
+}
+
+/**
+ * P is the 23-dof error state, velocity (world) at index 12. Twist linear cov matches the
+ * published body velocity.
  */
 template <typename Derived>
-inline void lio_pose_twist_cov(
+inline void lio_twist_cov(
   const Eigen::MatrixBase<Derived> & P,
   const Eigen::Matrix3d & R_world_imu,
-  std::array<double, 36> & pose,
   std::array<double, 36> & twist)
 {
-  pose.fill(0.0);
   twist.fill(0.0);
   const Eigen::Matrix3d & R = R_world_imu;
-  const Eigen::Matrix3d Ppp = P.template block<3, 3>(0, 0);
-  const Eigen::Matrix3d Ppr = P.template block<3, 3>(0, 3);
-  const Eigen::Matrix3d Prp = P.template block<3, 3>(3, 0);
-  const Eigen::Matrix3d Prr = P.template block<3, 3>(3, 3);
-  write_cov_block(pose, 0, 0, Ppp);
-  write_cov_block(pose, 0, 3, Ppr * R.transpose());
-  write_cov_block(pose, 3, 0, R * Prp);
-  write_cov_block(pose, 3, 3, R * Prr * R.transpose());
   const Eigen::Matrix3d Pvv = P.template block<3, 3>(12, 12);
   write_cov_block(twist, 0, 0, R.transpose() * Pvv * R);
   // ponytail: angular rate is not in the state. Large variance, not zero.
@@ -212,6 +215,22 @@ inline Eigen::Isometry3d lio_base_in_odom(
   const Eigen::Isometry3d & T_base_imu)
 {
   return T_odom_lio * T_lio_imu * T_base_imu.inverse();
+}
+
+/** LIO world -> a level frame: z against gravity, origin at base_link, x along base_link's heading. */
+inline Eigen::Isometry3d level_start(
+  const Eigen::Isometry3d & T_lio_imu, const Eigen::Vector3d & gravity,
+  const Eigen::Isometry3d & T_base_imu)
+{
+  const Eigen::Isometry3d T_lio_base = T_lio_imu * T_base_imu.inverse();
+  const Eigen::Vector3d z = -gravity.normalized();
+  const Eigen::Vector3d y = z.cross(T_lio_base.linear().col(0)).normalized();
+  Eigen::Isometry3d T_lio_level = Eigen::Isometry3d::Identity();
+  T_lio_level.linear().col(0) = y.cross(z);
+  T_lio_level.linear().col(1) = y;
+  T_lio_level.linear().col(2) = z;
+  T_lio_level.translation() = T_lio_base.translation();
+  return T_lio_level.inverse();
 }
 
 }  // namespace composite_sensing

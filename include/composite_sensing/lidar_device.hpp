@@ -8,6 +8,9 @@
 namespace composite_sensing
 {
 
+/// Livox Mid-360 spec: 40 m at 10 % reflectivity, 70 m at 80 %. The lidar driver and the mesh PF default to it.
+constexpr float kLidarRangeMaxM = 70.f;
+
 /** One lidar return in the sensor frame (FLU-ish / vendor native). */
 struct LidarPoint
 {
@@ -38,7 +41,7 @@ struct LidarOpenConfig
   float rotate_yaw_bias{0.f};
   float range_scale{0.001f};
   float range_bias{0.f};
-  float range_max{50.f};
+  float range_max{kLidarRangeMaxM};
   float range_min{0.4f};
   std::string frame_id{"unilidar_lidar"};
   // UDP / vendor-specific (ignored by serial Unitree)

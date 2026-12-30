@@ -21,10 +21,10 @@ struct MushrPfParams
    * when a scan has no odom steps (the first scan after a seed).
    */
   double odom_hz{200.0};
-  double twist_v_noise{0.02};   // m/s, each body axis, per odom step
+  double twist_v_noise{0.1};    // m/s, each body axis, per odom step
   double twist_w_noise{0.02};   // rad/s, each body axis, per odom step
-  // Tracking fixed noises, per odom step (bag 0830 sweep, 2026-12-24; mushr KM_X/Y 0.03, KM_THETA 0.1).
-  double xy_fix_noise{0.03};     // m, map frame (0.001 tested 2026-12-24: drifts, false kidnap alarms)
+  // Tracking fixed noises, per odom step (bag 0830 sweep, 2026-12-24; xy and twist_v 2026-12-29; mushr KM_X/Y 0.03, KM_THETA 0.1).
+  double xy_fix_noise{0.01};     // m, map frame (0.001 tested 2026-12-24: drifts, false kidnap alarms)
   double theta_fix_noise{0.003}; // rad about map z
   double z_fix_noise{0.0075};    // 6-DoF extension (mushr is 2-D): m
   double rp_fix_noise{0.0025};   // 6-DoF extension: roll/pitch rad
@@ -104,7 +104,7 @@ struct MeshLocalizerConfig
   double localize_hz{10.0};
   /** Global init box [xmin,ymin,zmin,xmax,ymax,zmax] meters. */
   std::array<double, 6> init_bb{-20, -20, 0, 20, 20, 2};
-  double max_ray_range_m{50.0};
+  double max_ray_range_m{kLidarRangeMaxM};
   MushrPfParams mushr{};
 };
 

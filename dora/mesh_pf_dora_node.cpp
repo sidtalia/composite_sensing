@@ -477,7 +477,7 @@ private:
     localize_hz_ = P_.d("localize_hz", 10.0);
     num_particles_ = P_.i("num_particles", 1024);
     beam_samples_ = P_.i("beam_samples", 1024);
-    max_ray_range_m_ = P_.d("max_ray_range_m", 50.0);
+    max_ray_range_m_ = P_.d("max_ray_range_m", composite_sensing::kLidarRangeMaxM);
     debug_particles_n_ = P_.i("debug_particles_n", 0);
     map_odom_lp_.set_tau(P_.d("map_odom_lowpass_tau_s", 0.0));
     global_init_on_start_ = P_.b("global_init_on_start", true);
@@ -770,7 +770,7 @@ private:
   double localize_hz_{10.0};
   int num_particles_{1024};
   int beam_samples_{1024};
-  double max_ray_range_m_{50.0};
+  double max_ray_range_m_{0.0};
   MapOdomLowpass map_odom_lp_;       // map_odom_lowpass_tau_s: low-pass on the published map<-odom
   int debug_particles_n_{0};          // > 0: send that many PF particles per scan on "particles" (debug viz)
   std::vector<float> particles_buf_;
