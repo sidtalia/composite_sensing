@@ -1,0 +1,34 @@
+Apply in FAST_LIO: patch -p1 < ikd_tree_snapshot.patch
+Reads the whole tree safely while its own rebuild thread is running. FastLioOdometry::correct() needs it.
+
+--- a/include/ikd-Tree/ikd_Tree.h
++++ b/include/ikd-Tree/ikd_Tree.h
+@@ -333,6 +333,7 @@
+     void Delete_Points(PointVector &PointToDel);
+     int Delete_Point_Boxes(vector<BoxPointType> &BoxPoints);
+     void flatten(KD_TREE_NODE *root, PointVector &Storage, delete_point_storage_set storage_type);
++    bool Snapshot(PointVector &Storage); // every live point; false while a background rebuild runs
+     void acquire_removed_points(PointVector &removed_points);
+     BoxPointType tree_range();
+     PointVector PCL_Storage;
+--- a/include/ikd-Tree/ikd_Tree.cpp
++++ b/include/ikd-Tree/ikd_Tree.cpp
+@@ -1658,6 +1658,18 @@
+ }
+
+ template <typename PointType>
++bool KD_TREE<PointType>::Snapshot(PointVector &Storage)
++{
++    // The rebuild thread holds this lock for a whole rebuild, so with it no node is being swapped or freed.
++    if (pthread_mutex_trylock(&rebuild_ptr_mutex_lock))
++        return false;
++    Storage.clear();
++    flatten(Root_Node, Storage, NOT_RECORD);
++    pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
++    return true;
++}
++
++template <typename PointType>
+ void KD_TREE<PointType>::delete_tree_nodes(KD_TREE_NODE **root)
+ {
+     if (*root == nullptr)

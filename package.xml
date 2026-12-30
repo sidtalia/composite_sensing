@@ -21,8 +21,10 @@
   <depend>tf2_ros</depend>
   <depend>tf2_eigen</depend>
   <depend>libpcl-dev</depend>
+  <depend>fast_gicp</depend>
   <depend>std_srvs</depend>
   <depend>std_msgs</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>librealsense2</depend>
   <depend>libopencv-dev</depend>
   <build_depend>assimp</build_depend>

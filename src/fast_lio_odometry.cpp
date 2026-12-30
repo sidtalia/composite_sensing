@@ -1,9 +1,14 @@
 #include "composite_sensing/fast_lio_odometry.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <mutex>
 #include <random>
+#include <thread>
 
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/point_cloud.h>
@@ -28,6 +33,10 @@ constexpr int kNumMatch = 5;
 constexpr float kLaserCov = 0.001f;
 constexpr float kMoveThreshold = 1.5f;
 constexpr int kPoseDof = 23;
+constexpr double kKeyframeGapM = 1.0;
+// A correction that moves every keyframe less than this waits: it is under the map's point noise.
+constexpr double kMinShiftM = 0.02;
+constexpr double kMinShiftRad = 1e-3;
 
 using PointType = pcl::PointXYZINormal;
 using PointCloud = pcl::PointCloud<PointType>;
@@ -125,6 +134,8 @@ public:
   }
 
   bool initializing() const { return imu_need_init_; }
+
+  void rotate_world(const Eigen::Matrix3d & R) { acc_s_last = R * acc_s_last; }
 
   // false → scan consumed by init, no undistorted cloud.
   bool process(
@@ -375,7 +386,7 @@ struct LioCore
       auto & points_near = nearest[static_cast<size_t>(i)];
       if (ekfom_data.converge) {
         std::vector<float> sq_dis(kNumMatch);
-        ikdtree.Nearest_Search(point_world, kNumMatch, points_near, sq_dis);
+        ikdtree->Nearest_Search(point_world, kNumMatch, points_near, sq_dis);
         point_selected[static_cast<size_t>(i)] = !(
           points_near.size() < kNumMatch || sq_dis[kNumMatch - 1] > 5);
       }
@@ -448,6 +459,7 @@ struct LioCore
     po.y = static_cast<float>(p_global(1));
     po.z = static_cast<float>(p_global(2));
     po.intensity = pi.intensity;
+    po.curvature = static_cast<float>(map_kfs.size() - 1);  // map points: their keyframe
   }
 
   Eigen::Vector3d pos_lid() const
@@ -501,7 +513,7 @@ struct LioCore
     }
     local_map = updated;
     if (!need_rm.empty()) {
-      ikdtree.Delete_Point_Boxes(need_rm);
+      ikdtree->Delete_Point_Boxes(need_rm);
     }
   }
 
@@ -548,20 +560,233 @@ struct LioCore
         to_add.push_back(feats_down_world->points[i]);
       }
     }
-    ikdtree.Add_Points(to_add, true);
-    ikdtree.Add_Points(no_down, false);
+    ikdtree->Add_Points(to_add, true);
+    ikdtree->Add_Points(no_down, false);
+    if (correcting) {  // the tree being built does not have these yet
+      late_down.insert(late_down.end(), to_add.begin(), to_add.end());
+      late_raw.insert(late_raw.end(), no_down.begin(), no_down.end());
+    }
+  }
+
+  Eigen::Isometry3d map_pose() const
+  {
+    return iso_pose(v3(state.pos), Eigen::Quaterniond(state.rot.toRotationMatrix()));
+  }
+
+  // Start a map keyframe at the current pose after kKeyframeGapM of travel.
+  void maybe_keyframe(FastLioScan & out)
+  {
+    const Eigen::Isometry3d T = map_pose();
+    if (!map_kfs.empty()) {
+      const Eigen::Isometry3d d = map_kfs.back().inverse() * T;
+      if (d.translation().norm() < kKeyframeGapM) {
+        return;
+      }
+      out.T_prev_kf = d;
+    }
+    out.keyframe = static_cast<int>(map_kfs.size());
+    out.down.reserve(feats_down_body->size());
+    for (const auto & p : feats_down_body->points) {
+      out.down.push_back({p.x, p.y, p.z});
+    }
+    map_kfs.push_back(T);
+  }
+
+  std::unique_ptr<KD_TREE<PointType>> make_tree() const
+  {
+    auto t = std::make_unique<KD_TREE<PointType>>();
+    t->set_downsample_param(static_cast<float>(cfg.filter_size_map));
+    return t;
+  }
+
+  // Rebuilds the tree from the points within map_radius of the robot, each moved with its keyframe.
+  // Parked points are in their keyframe's own frame, so a loop only has to change its pose.
+  void correct(const std::vector<Eigen::Isometry3d> & T_new)
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t n = T_new.size();
+    std::vector<Eigen::Isometry3d> old;
+    PointVector pts;
+    Eigen::Vector3d center;
+    std::chrono::steady_clock::time_point ts;
+    for (; ; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+      std::lock_guard<std::mutex> lk(mu);
+      ts = std::chrono::steady_clock::now();
+      if (n < 2 || map_kfs.size() < n) {
+        return;
+      }
+      center = v3(state.pos);
+      bool moved = (center - window_center).norm() > cfg.map_radius - cfg.det_range;
+      for (size_t k = 0; k < n && !moved; ++k) {
+        const Eigen::Isometry3d d = map_kfs[k].inverse() * T_new[k];
+        moved = d.translation().norm() > kMinShiftM ||
+          Eigen::AngleAxisd(d.linear()).angle() > kMinShiftRad;
+      }
+      if (!moved) {
+        return;
+      }
+      if (ikdtree->Snapshot(pts)) {  // false while the tree rebalances itself: let scans go on, retry
+        old = map_kfs;
+        correcting = true;
+        break;
+      }
+    }
+    const double ms_snap = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - ts).count();
+    const Eigen::Isometry3d C = T_new[n - 1] * old[n - 1].inverse();
+    std::vector<Eigen::Isometry3d> move(n);
+    for (size_t k = 0; k < n; ++k) {
+      move[k] = T_new[k] * old[k].inverse();
+    }
+    const auto move_all = [&](PointVector & v) {
+        for (auto & p : v) {
+          const auto k = static_cast<size_t>(p.curvature);
+          const Eigen::Vector3d q = (k < n ? move[k] : C) * Eigen::Vector3d(p.x, p.y, p.z);
+          p.x = static_cast<float>(q.x());
+          p.y = static_cast<float>(q.y());
+          p.z = static_cast<float>(q.z());
+        }
+      };
+    move_all(pts);
+    window_center = C * center;
+    move_window(pts, T_new, old, C);
+    auto tree = make_tree();
+    tree->Build(pts);
+    const auto t1 = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point t2;
+    size_t n_late = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      t2 = std::chrono::steady_clock::now();
+      n_late = late_down.size() + late_raw.size();
+      move_all(late_down);
+      move_all(late_raw);
+      tree->Add_Points(late_down, true);
+      tree->Add_Points(late_raw, false);
+      late_down.clear();
+      late_raw.clear();
+      correcting = false;
+      ikdtree.swap(tree);
+      for (size_t k = 0; k < map_kfs.size(); ++k) {
+        map_kfs[k] = k < n ? T_new[k] : C * map_kfs[k];
+      }
+      move_state(C);
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    tree.reset();  // the old tree, freed outside the lock
+    // Debug: LIO_MAP_LOG=<csv> logs one row per correction.
+    if (const char * path = std::getenv("LIO_MAP_LOG")) {
+      if (std::FILE * f = std::fopen(path, "a")) {
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+          };
+        size_t n_parked = 0;
+        for (const auto & v : parked) {
+          n_parked += v.size();
+        }
+        std::fprintf(
+          f, "%zu,%zu,%zu,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%zu,%.2f,%.2f\n", n, pts.size(), n_late,
+          (T_new[n - 1].translation() - old[n - 1].translation()).norm(),
+          Eigen::AngleAxisd(C.linear()).angle(), ms(ts, t1), ms(t1, t2),
+          ms(t2, t3), ms(t3, std::chrono::steady_clock::now()), n_parked, ms_snap, ms(t0, ts));
+        std::fclose(f);
+      }
+    }
+  }
+
+  // Park the points of pts beyond map_radius of window_center, and add the parked ones within it.
+  // pts is already at the keyframes' new poses.
+  void move_window(
+    PointVector & pts, const std::vector<Eigen::Isometry3d> & T_new,
+    const std::vector<Eigen::Isometry3d> & old, const Eigen::Isometry3d & C)
+  {
+    const auto pose = [&](size_t k) {return k < T_new.size() ? T_new[k] : C * old[k];};
+    const auto near = [&](const Eigen::Vector3d & p) {
+        return (p - window_center).norm() <= cfg.map_radius;
+      };
+    parked.resize(old.size());
+    std::vector<Eigen::Isometry3d> inv(old.size());
+    for (size_t k = 0; k < old.size(); ++k) {
+      inv[k] = pose(k).inverse();
+    }
+    // Take back first, so that a point parked below is not looked at again.
+    PointVector back;
+    for (size_t k = 0; k < parked.size(); ++k) {
+      if (parked[k].empty() ||
+        (inv[k].inverse().translation() - window_center).norm() > cfg.map_radius + cfg.det_range)
+      {
+        continue;
+      }
+      const Eigen::Isometry3d T = pose(k);
+      auto keep = parked[k].begin();
+      for (const auto & q : parked[k]) {
+        const Eigen::Vector3d p = T * Eigen::Vector3d(q.x(), q.y(), q.z());
+        if (!near(p)) {
+          *keep++ = q;
+          continue;
+        }
+        PointType w;
+        w.x = static_cast<float>(p.x());
+        w.y = static_cast<float>(p.y());
+        w.z = static_cast<float>(p.z());
+        w.intensity = q.w();
+        w.curvature = static_cast<float>(k);
+        back.push_back(w);
+      }
+      parked[k].erase(keep, parked[k].end());
+    }
+    auto keep = pts.begin();
+    for (const auto & w : pts) {
+      const Eigen::Vector3d p(w.x, w.y, w.z);
+      if (near(p)) {
+        *keep++ = w;
+        continue;
+      }
+      const auto k = static_cast<size_t>(w.curvature);
+      const Eigen::Vector3f q = (inv[k] * p).cast<float>();
+      parked[k].emplace_back(q.x(), q.y(), q.z(), w.intensity);
+    }
+    pts.erase(keep, pts.end());
+    pts.insert(pts.end(), back.begin(), back.end());
+  }
+
+  // Re-express the filter in the corrected world: a rigid change of frame, not a measurement.
+  void move_state(const Eigen::Isometry3d & C)
+  {
+    const Eigen::Matrix3d R = C.linear();
+    state_ikfom s = kf.get_x();
+    s.pos = C * v3(s.pos);
+    s.rot = MTK::SO3<double>(Eigen::Quaterniond(R * s.rot.toRotationMatrix()).normalized());
+    s.vel = R * v3(s.vel);
+    s.grav = S2(R * Eigen::Vector3d(s.grav[0], s.grav[1], s.grav[2]));
+    kf.change_x(s);
+    // shortcut: the 2-dof gravity block keeps its old tangent basis; fine for small rotations.
+    Eigen::Matrix<double, kPoseDof, kPoseDof> A;
+    A.setIdentity();
+    A.block<3, 3>(0, 0) = R;
+    A.block<3, 3>(12, 12) = R;
+    auto P = kf.get_P();
+    P = (A * P * A.transpose()).eval();
+    kf.change_P(P);
+    imu.rotate_world(R);
+    state = kf.get_x();
+    T_odom_map = T_odom_map * C.inverse();
   }
 
   FastLioOdom make_odom(double end) const
   {
     FastLioOdom odom;
     odom.stamp_ns = static_cast<int64_t>(std::llround(end * 1e9));
-    odom.position = v3(state.pos);
-    odom.orientation = Eigen::Quaterniond(state.rot.toRotationMatrix()).normalized();
-    odom.vel_body = odom.orientation.conjugate() * v3(state.vel);
-    lio_pose_twist_cov(
-      kf.get_P(), odom.orientation.toRotationMatrix(),
-      odom.pose_cov, odom.twist_cov);
+    odom.T_map_imu = map_pose();
+    const Eigen::Isometry3d T = T_odom_map * odom.T_map_imu;
+    const Eigen::Matrix3d R_map_imu = odom.T_map_imu.linear();
+    odom.position = T.translation();
+    odom.orientation = Eigen::Quaterniond(T.linear()).normalized();
+    odom.vel_body = R_map_imu.transpose() * v3(state.vel);
+    odom.gravity =
+      T_odom_map.linear() * Eigen::Vector3d(state.grav[0], state.grav[1], state.grav[2]);
+    lio_pose_twist_cov(kf.get_P(), R_map_imu, odom.pose_cov, odom.twist_cov);
+    rotate_cov6(odom.pose_cov, T_odom_map.linear());
     odom.valid = true;
     return odom;
   }
@@ -609,6 +834,7 @@ struct LioCore
   // One finished scan, or nothing if the front scan is still waiting / initializing.
   bool process_front(FastLioScan & finished, bool & produced)
   {
+    std::lock_guard<std::mutex> lk(mu);
     produced = false;
     if (pending.empty()) {
       return false;
@@ -645,14 +871,14 @@ struct LioCore
     down_surf.filter(*feats_down_body);
     feats_down_size = static_cast<int>(feats_down_body->size());
 
-    if (ikdtree.Root_Node == nullptr) {
+    if (ikdtree->Root_Node == nullptr) {
       if (feats_down_size > 5) {
-        ikdtree.set_downsample_param(cfg.filter_size_map);
+        maybe_keyframe(finished);
         feats_down_world->resize(feats_down_size);
         for (int i = 0; i < feats_down_size; ++i) {
           point_body_to_world(feats_down_body->points[i], feats_down_world->points[i]);
         }
-        ikdtree.Build(feats_down_world->points);
+        ikdtree->Build(feats_down_world->points);
       }
       finished.cloud = make_cloud(scan);
       finished.odom = make_odom(scan.end);
@@ -672,6 +898,7 @@ struct LioCore
     double solve_H_time = 0;
     kf.update_iterated_dyn_share_modified(kLaserCov, solve_H_time);
     state = kf.get_x();
+    maybe_keyframe(finished);
     map_incremental();
 
     finished.cloud = make_cloud(scan);
@@ -701,7 +928,16 @@ struct LioCore
   std::mt19937 point_rng;
   esekfom::esekf<state_ikfom, 12, input_ikfom> kf;
   state_ikfom state;
-  KD_TREE<PointType> ikdtree;
+  std::mutex mu;  // held for each scan; correct() swaps the map under it
+  std::vector<Eigen::Isometry3d> map_kfs;  // T_map_imu
+  std::unique_ptr<KD_TREE<PointType>> ikdtree{make_tree()};  // map near the robot; curvature = kf
+  // Only correct() touches these two, so they need no lock.
+  std::vector<std::vector<Eigen::Vector4f>> parked;  // far map per keyframe, its frame, + intensity
+  Eigen::Vector3d window_center{Eigen::Vector3d::Zero()};
+  bool correcting{false};
+  PointVector late_down;  // points added while a corrected tree is being built
+  PointVector late_raw;
+  Eigen::Isometry3d T_odom_map{Eigen::Isometry3d::Identity()};  // undoes the corrections
   pcl::VoxelGrid<PointType> down_surf;
   PointCloud::Ptr feats_undistort;
   PointCloud::Ptr feats_down_body;
@@ -788,6 +1024,11 @@ std::vector<FastLioScan> FastLioOdometry::push_cloud(const LidarFrame & raw)
     return {};
   }
   scan.end = scan.beg + max_off;
+  if (!impl_->cfg.deskew) {
+    for (auto & p : scan.cloud->points) {
+      p.curvature = static_cast<float>(max_off * 1000.0);  // every point measured at the scan end
+    }
+  }
   scan.meta.frame_id = raw.frame_id;
   impl_->pending.push_back(std::move(scan));
   return impl_->drain();
@@ -801,6 +1042,11 @@ bool FastLioOdometry::initialized() const
 size_t FastLioOdometry::pending_scans() const
 {
   return impl_->pending.size();
+}
+
+void FastLioOdometry::correct(const std::vector<Eigen::Isometry3d> & T_map_kf)
+{
+  impl_->correct(T_map_kf);
 }
 
 }  // namespace composite_sensing

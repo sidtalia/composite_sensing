@@ -13,13 +13,20 @@
 namespace composite_sensing
 {
 
-/** IMU-body pose in the FAST-LIO world frame (upstream "camera_init" ← "body"). */
+/**
+ * IMU-body pose in the FAST-LIO world frame (upstream "camera_init" ← "body").
+ * position/orientation/gravity are smooth: they do not step when a loop closes.
+ */
 struct FastLioOdom
 {
   int64_t stamp_ns{0};
+  /// The same IMU pose in the loop-closed map. Steps when a loop closes.
+  Eigen::Isometry3d T_map_imu{Eigen::Isometry3d::Identity()};
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
   Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
   Eigen::Vector3d vel_body{Eigen::Vector3d::Zero()};
+  /// Estimated gravity in the LIO world (the first IMU frame, so not z-down in general).
+  Eigen::Vector3d gravity{0.0, 0.0, -9.81};
   /// Pose covariance in the LIO world, row-major [x, y, z, rx, ry, rz].
   /// Rotation error is rotated out of the IMU frame into that world.
   std::array<double, 36> pose_cov{};
@@ -34,6 +41,12 @@ struct FastLioScan
 {
   LidarFrame cloud;
   FastLioOdom odom;
+  /// Index of the map keyframe this scan started, -1 for the scans in between.
+  int keyframe{-1};
+  /// Keyframe scans only: this keyframe's pose in the previous keyframe's frame, and the scan in
+  /// the lidar frame at filter_size_surf.
+  Eigen::Isometry3d T_prev_kf{Eigen::Isometry3d::Identity()};
+  std::vector<std::array<float, 3>> down;
 };
 
 /**
@@ -52,7 +65,12 @@ struct FastLioConfig
   double filter_size_map{0.5};
   double cube_len{1000.0};
   float det_range{100.f};
+  /// The search tree holds the map this close to the robot, metres; must exceed det_range. The rest
+  /// is parked per keyframe and comes back when the robot does. Needs correct() to be called.
+  double map_radius{150.0};
   int max_iterations{3};
+  /// false: the cloud is already deskewed to the scan end (a recorded /livox/cloud), leave it alone.
+  bool deskew{true};
   /// Isotropic Gaussian stddev on each lidar point, metres. 0 leaves points alone.
   float point_noise_std_m{0.f};
   uint32_t point_noise_seed{1};
@@ -76,6 +94,10 @@ inline void add_lidar_point_noise(
  * scan start) and Livox IMU. Returns the scan deskewed to scan end, in the
  * lidar frame, plus the post-update IMU pose.
  *
+ * Every metre of travel starts a map keyframe, and each map point carries the keyframe it was added
+ * under. correct() moves the keyframes (loop closure) and their points with them, so the scan
+ * matching runs on the corrected map.
+ *
  * ponytail: one instance. The measurement callback is a file-scope pointer
  * because IKFoM takes a function pointer. A second FastLioOdometry overwrites it.
  */
@@ -93,6 +115,13 @@ public:
 
   bool initialized() const;
   size_t pending_scans() const;
+
+  /// Move map keyframes 0..n-1 to these IMU poses; newer keyframes and the current state follow
+  /// keyframe n-1. Also moves the map window along with the robot, so call it at every keyframe.
+  /// Does nothing when neither has moved enough to matter. The tree is rebuilt on the calling
+  /// thread, so call it from another one than push_*, which only waits for the swap. One caller at a
+  /// time.
+  void correct(const std::vector<Eigen::Isometry3d> & T_map_kf);
 
 private:
   struct Impl;

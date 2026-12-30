@@ -29,6 +29,7 @@
 #include "composite_sensing/cloud_deskew.hpp"
 #include "composite_sensing/fast_lio_odometry.hpp"
 #include "composite_sensing/lio_slam.hpp"
+#include "composite_sensing/lio_slam_ros.hpp"
 
 namespace
 {
@@ -137,6 +138,8 @@ public:
     FastLioConfig cfg;
     cfg.lidar_T_wrt_imu = T_imu_lidar.translation();
     cfg.lidar_R_wrt_imu = T_imu_lidar.linear();
+    // Bags hold /livox/cloud after the lidar node deskewed it. Set true for /livox/cloud_raw.
+    cfg.deskew = declare_parameter<bool>("deskew.enable", false);
     cfg.point_noise_std_m = static_cast<float>(
       declare_parameter<double>("point_noise_std_m", 0.0));
     cfg.point_noise_seed = static_cast<uint32_t>(
@@ -145,12 +148,21 @@ public:
     path_pub_ = create_publisher<nav_msgs::msg::Path>(
       declare_parameter<std::string>("slam_path_topic", "/lidar_inertial/slam_path"),
       10);
+    slam_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(
+      declare_parameter<std::string>("slam_odom_topic", "/lidar_inertial/slam_odom"),
+      10);
     slam_ = std::make_unique<composite_sensing::LioSlam>(
       T_imu_lidar,
       [this](const std::vector<composite_sensing::SlamPose> & poses) {
+        std::vector<Eigen::Isometry3d> T(poses.size());
+        std::transform(
+          poses.begin(), poses.end(), T.begin(), [](const auto & p) {return p.T_world_imu;});
+        lio_->correct(T);
         std::lock_guard<std::mutex> lk(slam_mu_);
         slam_poses_ = poses;
-      });
+      },
+      declare_parameter<std::string>("fast_lio.map_dir", ""));
+    slam_ros_ = std::make_unique<composite_sensing::LioSlamRos>(*this, *slam_);
     if (cfg.point_noise_std_m > 0.f) {
       RCLCPP_WARN(
         get_logger(), "lidar point noise on: N(0, %.4f m), seed %u",
@@ -272,7 +284,7 @@ private:
         continue;
       }
       if (slam_) {
-        slam_->push(scan.cloud, scan.odom);
+        slam_->push(scan);
       }
       held_.push_back(scan.odom);
     }
@@ -342,6 +354,19 @@ private:
     msg.pose.covariance = pose_cov;
     msg.twist.covariance = twist_cov;
     odom_pub_->publish(msg);
+    // Same scan in the loop-closed map: steps at loop closures.
+    const Eigen::Isometry3d T_slam = composite_sensing::lio_base_in_odom(
+      T_odom_lio_, odom.T_map_imu, T_base_imu_);
+    const Eigen::Quaterniond q_slam(T_slam.rotation());
+    msg.pose.pose.position.x = T_slam.translation().x();
+    msg.pose.pose.position.y = T_slam.translation().y();
+    msg.pose.pose.position.z = T_slam.translation().z();
+    msg.pose.pose.orientation.x = q_slam.x();
+    msg.pose.pose.orientation.y = q_slam.y();
+    msg.pose.pose.orientation.z = q_slam.z();
+    msg.pose.pose.orientation.w = q_slam.w();
+    msg.pose.covariance[0] = -1.0;  // unknown: pose_cov is FAST-LIO's
+    slam_odom_pub_->publish(msg);
     publish_slam();
   }
 
@@ -399,7 +424,9 @@ private:
   std::vector<composite_sensing::SlamPose> slam_poses_;
   bool slam_announced_{false};
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr slam_odom_pub_;
   std::unique_ptr<composite_sensing::LioSlam> slam_;
+  std::unique_ptr<composite_sensing::LioSlamRos> slam_ros_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr ekf_sub_;

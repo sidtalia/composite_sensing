@@ -1,0 +1,632 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dcc5bdc..158e709 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -111,7 +111,7 @@ endif()
+
+ ### CUDA ###
+ if(BUILD_VGICP_CUDA)
+-  set(CUDA_NVCC_FLAGS "--expt-relaxed-constexpr")
++  list(APPEND CUDA_NVCC_FLAGS "--expt-relaxed-constexpr")  # keep -arch etc. from the command line
+   add_definitions(-DUSE_VGICP_CUDA)
+
+   cuda_add_library(fast_vgicp_cuda SHARED
+diff --git a/include/fast_gicp/cuda/fast_vgicp_cuda.cuh b/include/fast_gicp/cuda/fast_vgicp_cuda.cuh
+index be1dcb5..8c85369 100644
+--- a/include/fast_gicp/cuda/fast_vgicp_cuda.cuh
++++ b/include/fast_gicp/cuda/fast_vgicp_cuda.cuh
+@@ -8,23 +8,20 @@
+
+ #include <fast_gicp/gicp/gicp_settings.hpp>
+
+-namespace thrust {
+-
+-template <typename T1, typename T2>
+-class pair;
+-
+-template <typename T>
+-class device_allocator;
+-
+-template <typename T, typename Alloc>
+-class device_vector;
+-}  // namespace thrust
++// CUDA 13 (CCCL 3): thrust::pair is an alias of cuda::std::pair, so it cannot be forward-declared.
++#include <thrust/pair.h>
++#include <thrust/device_vector.h>
+
+ namespace fast_gicp {
+ namespace cuda {
+
+ class GaussianVoxelMap;
+
++// A cloud kept on the GPU: points and regularized covariances from its 20 nearest neighbours.
++struct DeviceCloud;
++using DeviceCloudPtr = std::shared_ptr<const DeviceCloud>;
++DeviceCloudPtr make_device_cloud(const std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f>>& points, RegularizationMethod method);
++
+ class FastVGICPCudaCore {
+ public:
+   using Points = thrust::device_vector<Eigen::Vector3f, thrust::device_allocator<Eigen::Vector3f>>;
+@@ -66,6 +63,10 @@ public:
+
+   void create_target_voxelmap();
+
++  void set_source(const DeviceCloudPtr& cloud);
++  void set_target(const std::vector<DeviceCloudPtr>& clouds, const std::vector<Eigen::Isometry3f, Eigen::aligned_allocator<Eigen::Isometry3f>>& poses);
++  void nearest_inliers(const Eigen::Isometry3f& trans, float max_dist, int& n_in, double& sum_sq) const;
++
+   void update_correspondences(const Eigen::Isometry3d& trans);
+
+   double compute_error(const Eigen::Isometry3d& trans, Eigen::Matrix<double, 6, 6>* H, Eigen::Matrix<double, 6, 1>* b) const;
+diff --git a/include/fast_gicp/cuda/grid_knn.cuh b/include/fast_gicp/cuda/grid_knn.cuh
+new file mode 100644
+index 0000000..900744c
+--- /dev/null
++++ b/include/fast_gicp/cuda/grid_knn.cuh
+@@ -0,0 +1,204 @@
++#ifndef FAST_GICP_CUDA_GRID_KNN_CUH
++#define FAST_GICP_CUDA_GRID_KNN_CUH
++
++// K nearest neighbours on the GPU through a voxel hash. Reference points are sorted by voxel, and an
++// open-addressing table maps voxel -> [begin, end) of that run. A query scans voxel shells outward
++// and stops once its K-th distance is inside the scanned radius, so the result is exact for every
++// neighbour within max_dist. Missing neighbours (fewer than K within the scanned cube) get index -1
++// and d2 = FLT_MAX.
++
++#include <Eigen/Core>
++#include <thrust/device_vector.h>
++#include <thrust/execution_policy.h>
++#include <thrust/for_each.h>
++#include <thrust/gather.h>
++#include <thrust/sequence.h>
++#include <thrust/sort.h>
++#include <thrust/transform.h>
++#include <thrust/iterator/counting_iterator.h>
++#include <fast_gicp/cuda/vector3_hash.cuh>
++
++namespace fast_gicp {
++namespace cuda {
++namespace grid_knn_detail {
++
++constexpr unsigned long long kEmpty = ~0ull;
++
++// 21 bits per axis: +-2^20 voxels.
++__host__ __device__ inline unsigned long long voxel_key(int x, int y, int z) {
++  return ((static_cast<unsigned long long>(x + (1 << 20)) & 0x1FFFFF) << 42) |
++         ((static_cast<unsigned long long>(y + (1 << 20)) & 0x1FFFFF) << 21) |
++         (static_cast<unsigned long long>(z + (1 << 20)) & 0x1FFFFF);
++}
++
++__host__ __device__ inline unsigned slot_of(unsigned long long key, unsigned mask) {
++  uint64_t h = 0;
++  hash_combine(h, key);
++  return static_cast<unsigned>(h) & mask;
++}
++
++struct key_kernel {
++  const Eigen::Vector3f* p;
++  float cell;
++  __device__ unsigned long long operator()(int i) const {
++    const Eigen::Vector3f c = p[i] / cell;
++    return voxel_key(floorf(c.x()), floorf(c.y()), floorf(c.z()));
++  }
++};
++
++// One thread per run start inserts the voxel and its [begin, end).
++struct insert_kernel {
++  const unsigned long long* sorted;
++  int n;
++  unsigned long long* keys;
++  int2* ranges;
++  unsigned mask;
++  __device__ void operator()(int i) const {
++    const unsigned long long k = sorted[i];
++    if(i > 0 && sorted[i - 1] == k) {
++      return;
++    }
++    int end = i + 1;
++    while(end < n && sorted[end] == k) {
++      end++;
++    }
++    unsigned s = slot_of(k, mask);
++    while(atomicCAS(&keys[s], kEmpty, k) != kEmpty) {
++      s = (s + 1) & mask;
++    }
++    ranges[s] = make_int2(i, end);
++  }
++};
++
++template <int K>
++struct query_kernel {
++  float cell;
++  int max_ring;
++  const Eigen::Vector3f* pts;  // reference points sorted by voxel
++  const int* ids;              // original index of each sorted point
++  const unsigned long long* keys;
++  const int2* ranges;
++  unsigned mask;
++  const Eigen::Vector3f* query;
++  int* out_idx;
++  float* out_d2;
++
++  __device__ int2 find(unsigned long long k) const {
++    for(unsigned s = slot_of(k, mask);; s = (s + 1) & mask) {
++      const unsigned long long t = keys[s];
++      if(t == k) {
++        return ranges[s];
++      }
++      if(t == kEmpty) {
++        return make_int2(0, 0);
++      }
++    }
++  }
++
++  __device__ void operator()(int i) const {
++    float d2[K];
++    int idx[K];
++    for(int k = 0; k < K; k++) {
++      d2[k] = 3.402823e38f;
++      idx[k] = -1;
++    }
++    const Eigen::Vector3f q = query[i];
++    const int cx = floorf(q.x() / cell), cy = floorf(q.y() / cell), cz = floorf(q.z() / cell);
++    for(int r = 0; r <= max_ring; r++) {
++      for(int dx = -r; dx <= r; dx++) {
++        for(int dy = -r; dy <= r; dy++) {
++          for(int dz = -r; dz <= r; dz++) {
++            if(max(abs(dx), max(abs(dy), abs(dz))) != r) {
++              continue;  // shell only: inner rings are done
++            }
++            const int2 run = find(voxel_key(cx + dx, cy + dy, cz + dz));
++            for(int j = run.x; j < run.y; j++) {
++              const float d = (pts[j] - q).squaredNorm();
++              if(d >= d2[K - 1]) {
++                continue;
++              }
++              int k = K - 1;
++              for(; k > 0 && d2[k - 1] > d; k--) {
++                d2[k] = d2[k - 1];
++                idx[k] = idx[k - 1];
++              }
++              d2[k] = d;
++              idx[k] = ids[j];
++            }
++          }
++        }
++      }
++      // Every point closer than r * cell lies in rings 0..r, so the K found are final.
++      if(d2[K - 1] <= (r * cell) * (r * cell)) {
++        break;
++      }
++    }
++    for(int k = 0; k < K; k++) {
++      out_idx[i * K + k] = idx[k];
++      if(out_d2) {
++        out_d2[i * K + k] = d2[k];
++      }
++    }
++  }
++};
++
++}  // namespace grid_knn_detail
++
++// K nearest ref points of each query point, nearest first: idx and (optional) d2 hold n_query * K.
++// Exact within max_dist; cell sets only the speed (about the K-th neighbour distance is best).
++template <int K>
++void grid_knn(
++  const thrust::device_vector<Eigen::Vector3f>& ref,
++  const thrust::device_vector<Eigen::Vector3f>& query,
++  float cell,
++  float max_dist,
++  thrust::device_vector<int>& idx,
++  thrust::device_vector<float>* d2) {
++  using namespace grid_knn_detail;
++  const int n = static_cast<int>(ref.size());
++  thrust::device_vector<unsigned long long> sorted(n);
++  thrust::device_vector<int> ids(n);
++  thrust::transform(thrust::device, thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(n), sorted.begin(), key_kernel{thrust::raw_pointer_cast(ref.data()), cell});
++  thrust::sequence(ids.begin(), ids.end());
++  thrust::sort_by_key(sorted.begin(), sorted.end(), ids.begin());
++  thrust::device_vector<Eigen::Vector3f> pts(n);
++  thrust::gather(ids.begin(), ids.end(), ref.begin(), pts.begin());
++
++  unsigned cap = 1;
++  while(cap < 2u * static_cast<unsigned>(n)) {
++    cap <<= 1;  // load factor <= 0.5
++  }
++  thrust::device_vector<unsigned long long> keys(cap, kEmpty);
++  thrust::device_vector<int2> ranges(cap);
++  thrust::for_each(
++    thrust::device,
++    thrust::counting_iterator<int>(0),
++    thrust::counting_iterator<int>(n),
++    insert_kernel{thrust::raw_pointer_cast(sorted.data()), n, thrust::raw_pointer_cast(keys.data()), thrust::raw_pointer_cast(ranges.data()), cap - 1});
++
++  const int m = static_cast<int>(query.size());
++  idx.resize(static_cast<size_t>(m) * K);
++  if(d2) {
++    d2->resize(static_cast<size_t>(m) * K);
++  }
++  thrust::for_each(
++    thrust::device,
++    thrust::counting_iterator<int>(0),
++    thrust::counting_iterator<int>(m),
++    query_kernel<K>{
++      cell,
++      static_cast<int>(ceilf(max_dist / cell)),
++      thrust::raw_pointer_cast(pts.data()),
++      thrust::raw_pointer_cast(ids.data()),
++      thrust::raw_pointer_cast(keys.data()),
++      thrust::raw_pointer_cast(ranges.data()),
++      cap - 1,
++      thrust::raw_pointer_cast(query.data()),
++      thrust::raw_pointer_cast(idx.data()),
++      d2 ? thrust::raw_pointer_cast(d2->data()) : nullptr});
++}
++
++}  // namespace cuda
++}  // namespace fast_gicp
++
++#endif
+diff --git a/include/fast_gicp/cuda/ndt_cuda.cuh b/include/fast_gicp/cuda/ndt_cuda.cuh
+index 5a70f75..4f0dbd1 100644
+--- a/include/fast_gicp/cuda/ndt_cuda.cuh
++++ b/include/fast_gicp/cuda/ndt_cuda.cuh
+@@ -9,16 +9,9 @@
+ #include <fast_gicp/ndt/ndt_settings.hpp>
+ #include <fast_gicp/gicp/gicp_settings.hpp>
+
+-namespace thrust {
+-template <typename T1, typename T2>
+-class pair;
+-
+-template <typename T>
+-class device_allocator;
+-
+-template <typename T, typename Alloc>
+-class device_vector;
+-}  // namespace thrust
++// CUDA 13 (CCCL 3): thrust::pair is an alias of cuda::std::pair, so it cannot be forward-declared.
++#include <thrust/pair.h>
++#include <thrust/device_vector.h>
+
+ namespace fast_gicp {
+ namespace cuda {
+diff --git a/include/fast_gicp/gicp/fast_vgicp_cuda.hpp b/include/fast_gicp/gicp/fast_vgicp_cuda.hpp
+index 2eb21d7..1ab4614 100644
+--- a/include/fast_gicp/gicp/fast_vgicp_cuda.hpp
++++ b/include/fast_gicp/gicp/fast_vgicp_cuda.hpp
+@@ -16,6 +16,7 @@ namespace fast_gicp {
+
+ namespace cuda {
+ class FastVGICPCudaCore;
++struct DeviceCloud;
+ }
+
+ enum class NearestNeighborMethod { CPU_PARALLEL_KDTREE, GPU_BRUTEFORCE, GPU_RBF_KERNEL };
+@@ -67,6 +68,15 @@ public:
+   virtual void setInputSource(const PointCloudSourceConstPtr& cloud) override;
+   virtual void setInputTarget(const PointCloudTargetConstPtr& cloud) override;
+
++  // Clouds kept on the GPU, with covariances from a GPU k-NN. The target is assembled on the GPU
++  // from several clouds and poses (points R p + t, covariances R C R^T).
++  using DeviceCloudPtr = std::shared_ptr<const cuda::DeviceCloud>;
++  DeviceCloudPtr toDevice(const PointCloudSource& cloud) const;
++  void setSource(const DeviceCloudPtr& cloud);
++  void setTarget(const std::vector<DeviceCloudPtr>& clouds, const std::vector<Eigen::Isometry3f, Eigen::aligned_allocator<Eigen::Isometry3f>>& poses);
++  // Source points whose nearest target point is within max_dist after trans (GPU brute force).
++  void nearestInliers(const Eigen::Isometry3d& trans, double max_dist, int& n_in, double& sum_sq) const;
++
+ protected:
+   virtual void computeTransformation(PointCloudSource& output, const Matrix4& guess) override;
+   virtual double linearize(const Eigen::Isometry3d& trans, Eigen::Matrix<double, 6, 6>* H = nullptr, Eigen::Matrix<double, 6, 1>* b = nullptr) override;
+diff --git a/include/fast_gicp/gicp/impl/fast_vgicp_cuda_impl.hpp b/include/fast_gicp/gicp/impl/fast_vgicp_cuda_impl.hpp
+index 2693a88..812b75f 100644
+--- a/include/fast_gicp/gicp/impl/fast_vgicp_cuda_impl.hpp
++++ b/include/fast_gicp/gicp/impl/fast_vgicp_cuda_impl.hpp
+@@ -39,6 +39,7 @@ void FastVGICPCuda<PointSource, PointTarget>::setCorrespondenceRandomness(int k)
+
+ template<typename PointSource, typename PointTarget>
+ void FastVGICPCuda<PointSource, PointTarget>::setResolution(double resolution) {
++  this->voxel_resolution_ = resolution;  // computeTransformation() re-applies voxel_resolution_
+   vgicp_cuda_->set_resolution(resolution);
+ }
+
+@@ -140,6 +141,29 @@ void FastVGICPCuda<PointSource, PointTarget>::setInputTarget(const PointCloudTar
+   vgicp_cuda_->create_target_voxelmap();
+ }
+
++template<typename PointSource, typename PointTarget>
++typename FastVGICPCuda<PointSource, PointTarget>::DeviceCloudPtr FastVGICPCuda<PointSource, PointTarget>::toDevice(const PointCloudSource& cloud) const {
++  std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f>> points(cloud.size());
++  std::transform(cloud.begin(), cloud.end(), points.begin(), [](const PointSource& pt) { return pt.getVector3fMap(); });
++  return cuda::make_device_cloud(points, regularization_method_);
++}
++
++template<typename PointSource, typename PointTarget>
++void FastVGICPCuda<PointSource, PointTarget>::setSource(const DeviceCloudPtr& cloud) {
++  vgicp_cuda_->set_source(cloud);
++}
++
++template<typename PointSource, typename PointTarget>
++void FastVGICPCuda<PointSource, PointTarget>::setTarget(const std::vector<DeviceCloudPtr>& clouds, const std::vector<Eigen::Isometry3f, Eigen::aligned_allocator<Eigen::Isometry3f>>& poses) {
++  vgicp_cuda_->set_resolution(voxel_resolution_);
++  vgicp_cuda_->set_target(clouds, poses);
++}
++
++template<typename PointSource, typename PointTarget>
++void FastVGICPCuda<PointSource, PointTarget>::nearestInliers(const Eigen::Isometry3d& trans, double max_dist, int& n_in, double& sum_sq) const {
++  vgicp_cuda_->nearest_inliers(trans.cast<float>(), static_cast<float>(max_dist), n_in, sum_sq);
++}
++
+ template<typename PointSource, typename PointTarget>
+ void FastVGICPCuda<PointSource, PointTarget>::computeTransformation(PointCloudSource& output, const Matrix4& guess) {
+   vgicp_cuda_->set_resolution(this->voxel_resolution_);
+diff --git a/include/fast_gicp/gicp/impl/lsq_registration_impl.hpp b/include/fast_gicp/gicp/impl/lsq_registration_impl.hpp
+index a9fb8ba..203a003 100644
+--- a/include/fast_gicp/gicp/impl/lsq_registration_impl.hpp
++++ b/include/fast_gicp/gicp/impl/lsq_registration_impl.hpp
+@@ -51,7 +51,13 @@ double LsqRegistration<PointTarget, PointSource>::evaluateCost(const Eigen::Matr
+
+ template <typename PointTarget, typename PointSource>
+ void LsqRegistration<PointTarget, PointSource>::computeTransformation(PointCloudSource& output, const Matrix4& guess) {
+-  Eigen::Isometry3d x0 = Eigen::Isometry3d(guess.template cast<double>());
++  optimize(Eigen::Isometry3d(guess.template cast<double>()));
++  pcl::transformPointCloud(*input_, output, final_transformation_);
++}
++
++template <typename PointTarget, typename PointSource>
++Eigen::Isometry3d LsqRegistration<PointTarget, PointSource>::optimize(const Eigen::Isometry3d& guess) {
++  Eigen::Isometry3d x0 = guess;
+
+   lm_lambda_ = -1.0;
+   converged_ = false;
+@@ -75,7 +81,7 @@ void LsqRegistration<PointTarget, PointSource>::computeTransformation(PointCloud
+   }
+
+   final_transformation_ = x0.cast<float>().matrix();
+-  pcl::transformPointCloud(*input_, output, final_transformation_);
++  return x0;
+ }
+
+ template <typename PointTarget, typename PointSource>
+diff --git a/include/fast_gicp/gicp/lsq_registration.hpp b/include/fast_gicp/gicp/lsq_registration.hpp
+index f1450b0..b9bac0c 100644
+--- a/include/fast_gicp/gicp/lsq_registration.hpp
++++ b/include/fast_gicp/gicp/lsq_registration.hpp
+@@ -56,6 +56,9 @@ public:
+
+   double evaluateCost(const Eigen::Matrix4f& relative_pose, Eigen::Matrix<double, 6, 6>* H = nullptr, Eigen::Matrix<double, 6, 1>* b = nullptr);
+
++  // The optimization alone: no PCL clouds needed (computeTransformation wraps it). Returns the pose.
++  Eigen::Isometry3d optimize(const Eigen::Isometry3d& guess);
++
+   virtual void swapSourceAndTarget() {}
+   virtual void clearSource() {}
+   virtual void clearTarget() {}
+diff --git a/src/fast_gicp/cuda/covariance_estimation_rbf.cu b/src/fast_gicp/cuda/covariance_estimation_rbf.cu
+index 7aa4c86..f9081f9 100644
+--- a/src/fast_gicp/cuda/covariance_estimation_rbf.cu
++++ b/src/fast_gicp/cuda/covariance_estimation_rbf.cu
+@@ -2,8 +2,6 @@
+
+ #include <thrust/device_vector.h>
+
+-#include <thrust/async/for_each.h>
+-#include <thrust/async/transform.h>
+
+ namespace fast_gicp {
+ namespace cuda {
+@@ -130,20 +128,16 @@ void covariance_estimation_rbf(const thrust::device_vector<Eigen::Vector3f>& poi
+
+   thrust::device_vector<NormalDistribution> accumulated_dists(points.size() * num_blocks);
+
+-  thrust::system::cuda::detail::unique_stream stream;
+-  std::vector<thrust::system::cuda::unique_eager_event> events(num_blocks);
+-
+   // accumulate kerneled point distributions
+   for (int i = 0; i < num_blocks; i++) {
+     covariance_estimation_kernel kernel(exp_factor_ptr, max_dist_ptr, ext_points.data() + covariance_estimation_kernel::BLOCK_SIZE * i);
+-    auto event = thrust::async::transform(points.begin(), points.end(), accumulated_dists.begin() + points.size() * i, kernel);
+-    events[i] = std::move(event);
+-    thrust::system::cuda::detail::create_dependency(stream, events[i]);
++    // CUDA 13 removed thrust::async and unique_stream: default stream, in order.
++    thrust::transform(thrust::cuda::par, points.begin(), points.end(), accumulated_dists.begin() + points.size() * i, kernel);
+   }
+
+   // finalize distributions
+   thrust::transform(
+-    thrust::cuda::par.on(stream.native_handle()),
++    thrust::cuda::par,
+     thrust::counting_iterator<int>(0),
+     thrust::counting_iterator<int>(points.size()),
+     covariances.begin(),
+diff --git a/src/fast_gicp/cuda/fast_vgicp_cuda.cu b/src/fast_gicp/cuda/fast_vgicp_cuda.cu
+index 9b3c72b..6f43a93 100644
+--- a/src/fast_gicp/cuda/fast_vgicp_cuda.cu
++++ b/src/fast_gicp/cuda/fast_vgicp_cuda.cu
+@@ -5,6 +5,10 @@
+ #include <thrust/device_vector.h>
+
+ #include <fast_gicp/cuda/brute_force_knn.cuh>
++#include <fast_gicp/cuda/grid_knn.cuh>
++#include <stdexcept>
++#include <thrust/for_each.h>
++#include <thrust/iterator/counting_iterator.h>
+ #include <fast_gicp/cuda/covariance_estimation.cuh>
+ #include <fast_gicp/cuda/covariance_regularization.cuh>
+ #include <fast_gicp/cuda/gaussian_voxelmap.cuh>
+@@ -256,7 +260,7 @@ void FastVGICPCudaCore::get_target_covariances(std::vector<Eigen::Matrix3f, Eige
+
+ void FastVGICPCudaCore::create_target_voxelmap() {
+   assert(target_points && target_covariances);
+-  if(!voxelmap) {
++  if(!voxelmap || voxelmap->voxelmap_info.voxel_resolution != static_cast<float>(resolution)) {  // resolution may change
+     voxelmap.reset(new GaussianVoxelMap(resolution));
+   }
+   voxelmap->create_voxelmap(*target_points, *target_covariances);
+@@ -283,5 +287,103 @@ double FastVGICPCudaCore::compute_error(const Eigen::Isometry3d& trans, Eigen::M
+   return compute_derivatives(*source_points, *source_covariances, *voxelmap, *voxel_correspondences, trans_ptr.data(), trans_ptr.data() + 1, H, b);
+ }
+
++struct DeviceCloud {
++  FastVGICPCudaCore::Points points;
++  FastVGICPCudaCore::Matrices covs;
++};
++
++namespace {
++
++// Neighbours missing within the search radius (index -1) repeat the farthest one found; the point
++// itself is always found, so every slot gets a valid index.
++template <int K>
++struct pad_neighbors_kernel {
++  int* idx;
++  __device__ void operator()(int i) const {
++    for(int k = 1; k < K; k++) {
++      if(idx[i * K + k] < 0) {
++        idx[i * K + k] = idx[i * K + k - 1];
++      }
++    }
++  }
++};
++
++struct transform_point_kernel {
++  Eigen::Matrix3f R;
++  Eigen::Vector3f t;
++  __host__ __device__ Eigen::Vector3f operator()(const Eigen::Vector3f& p) const { return R * p + t; }
++};
++
++struct rotate_cov_kernel {
++  Eigen::Matrix3f R;
++  __host__ __device__ Eigen::Matrix3f operator()(const Eigen::Matrix3f& c) const { return R * c * R.transpose(); }
++};
++
++}  // namespace
++
++DeviceCloudPtr make_device_cloud(const std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f>>& points, RegularizationMethod method) {
++  constexpr int k = 20;
++  if(points.size() < k) {
++    throw std::runtime_error("make_device_cloud: fewer points than neighbours");
++  }
++  auto c = std::make_shared<DeviceCloud>();
++  thrust::host_vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f>> h(points.begin(), points.end());
++  c->points = h;
++  const int n = static_cast<int>(points.size());
++  // 1 m voxels: the 20th neighbour of a 0.2 m-voxelised scan is about 0.5 m away, so most queries
++  // stop after the first shell. Neighbours past 5 m are not searched (isolated far returns).
++  thrust::device_vector<int> neighbors;
++  grid_knn<k>(c->points, c->points, 1.0f, 5.0f, neighbors, nullptr);
++  thrust::for_each(thrust::device, thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(n),
++    pad_neighbors_kernel<k>{thrust::raw_pointer_cast(neighbors.data())});
++  c->covs.resize(n);
++  covariance_estimation(c->points, k, neighbors, c->covs);
++  covariance_regularization(c->points, c->covs, method);
++  return c;
++}
++
++void FastVGICPCudaCore::set_source(const DeviceCloudPtr& cloud) {
++  source_points.reset(new Points(cloud->points));
++  source_covariances.reset(new Matrices(cloud->covs));
++}
++
++void FastVGICPCudaCore::set_target(const std::vector<DeviceCloudPtr>& clouds, const std::vector<Eigen::Isometry3f, Eigen::aligned_allocator<Eigen::Isometry3f>>& poses) {
++  size_t n = 0;
++  for(const auto& c : clouds) {
++    n += c->points.size();
++  }
++  target_points.reset(new Points(n));
++  target_covariances.reset(new Matrices(n));
++  size_t off = 0;
++  for(size_t i = 0; i < clouds.size(); i++) {
++    const Eigen::Matrix3f R = poses[i].linear();
++    const Eigen::Vector3f t = poses[i].translation();
++    const DeviceCloud& c = *clouds[i];
++    thrust::transform(thrust::cuda::par, c.points.begin(), c.points.end(), target_points->begin() + off, transform_point_kernel{R, t});
++    thrust::transform(thrust::cuda::par, c.covs.begin(), c.covs.end(), target_covariances->begin() + off, rotate_cov_kernel{R});
++    off += c.points.size();
++  }
++  create_target_voxelmap();
++}
++
++void FastVGICPCudaCore::nearest_inliers(const Eigen::Isometry3f& trans, float max_dist, int& n_in, double& sum_sq) const {
++  const int n = static_cast<int>(source_points->size());
++  Points moved(n);
++  thrust::transform(thrust::cuda::par, source_points->begin(), source_points->end(), moved.begin(),
++    transform_point_kernel{trans.linear(), trans.translation()});
++  thrust::device_vector<int> idx;
++  thrust::device_vector<float> d2;
++  grid_knn<1>(*target_points, moved, max_dist, max_dist, idx, &d2);
++  const thrust::host_vector<float> h = d2;
++  n_in = 0;
++  sum_sq = 0.0;
++  for(const float d : h) {
++    if(d <= max_dist * max_dist) {
++      n_in++;
++      sum_sq += d;
++    }
++  }
++}
++
+ }  // namespace cuda
+ }  // namespace fast_gicp
+diff --git a/src/fast_gicp/cuda/find_voxel_correspondences.cu b/src/fast_gicp/cuda/find_voxel_correspondences.cu
+index 9edb65e..73873b7 100644
+--- a/src/fast_gicp/cuda/find_voxel_correspondences.cu
++++ b/src/fast_gicp/cuda/find_voxel_correspondences.cu
+@@ -3,7 +3,6 @@
+
+ #include <thrust/remove.h>
+ #include <thrust/device_vector.h>
+-#include <thrust/async/transform.h>
+ #include <fast_gicp/cuda/vector3_hash.cuh>
+ #include <fast_gicp/cuda/gaussian_voxelmap.cuh>
+ #include <fast_gicp/cuda/find_voxel_correspondences.cuh>
+@@ -86,24 +85,20 @@ void find_voxel_correspondences(
+   const thrust::device_ptr<const Eigen::Isometry3f>& x_ptr,
+   const thrust::device_vector<Eigen::Vector3i>& offsets,
+   thrust::device_vector<thrust::pair<int, int>>& correspondences) {
+-  std::vector<thrust::system::cuda::unique_eager_event> events(offsets.size());
+
+   // find correspondences
+   correspondences.resize(src_points.size() * offsets.size());
+   for(int i=0; i<offsets.size(); i++) {
+-    auto event = thrust::async::transform(
++    // CUDA 13 removed thrust::async.
++    thrust::transform(
++      thrust::cuda::par,
+       thrust::counting_iterator<int>(0),
+       thrust::counting_iterator<int>(src_points.size()),
+       correspondences.begin() + src_points.size() * i,
+       find_voxel_correspondences_kernel(voxelmap, src_points, x_ptr, offsets.data() + i));
+
+-    events[i] = std::move(event);
+   }
+
+-  // synchronize
+-  for(auto& event: events) {
+-    event.wait();
+-  }
+
+   // remove invlid correspondences
+   auto remove_loc = thrust::remove_if(correspondences.begin(), correspondences.end(), invalid_correspondence_kernel());
+diff --git a/thirdparty/nvbio/nvbio/basic/iterator.h b/thirdparty/nvbio/nvbio/basic/iterator.h
+index ad283764..4afdf596 100644
+--- a/thirdparty/nvbio/nvbio/basic/iterator.h
++++ b/thirdparty/nvbio/nvbio/basic/iterator.h
+@@ -74,11 +74,11 @@ typedef thrust::forward_device_iterator_tag         forward_device_iterator_tag;
+ typedef thrust::bidirectional_device_iterator_tag   bidirectional_device_iterator_tag;
+ typedef thrust::random_access_device_iterator_tag   random_access_device_iterator_tag;
+
+-typedef thrust::input_universal_iterator_tag           input_universal_iterator_tag;
+-typedef thrust::output_universal_iterator_tag          output_universal_iterator_tag;
+-typedef thrust::forward_universal_iterator_tag         forward_universal_iterator_tag;
+-typedef thrust::bidirectional_universal_iterator_tag   bidirectional_universal_iterator_tag;
+-typedef thrust::random_access_universal_iterator_tag   random_access_universal_iterator_tag;
++struct input_universal_iterator_tag {};  // removed in CUDA 13 thrust
++struct output_universal_iterator_tag {};  // removed in CUDA 13 thrust
++struct forward_universal_iterator_tag {};  // removed in CUDA 13 thrust
++struct bidirectional_universal_iterator_tag {};  // removed in CUDA 13 thrust
++struct random_access_universal_iterator_tag {};  // removed in CUDA 13 thrust
+
+ template <typename iterator_category> struct iterator_category_system {};
+ template <>                           struct iterator_category_system<input_host_iterator_tag>              { typedef host_tag   type; };

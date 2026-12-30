@@ -11,6 +11,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_eigen REQUIRED)
@@ -139,7 +140,13 @@ if(EXISTS "${UNITREE_SDK_LIB}")
     message(FATAL_ERROR
       "GTSAM not found. In-process FAST-LIO loop closure needs libgtsam.")
   endif()
-  set(LIO_SLAM_LIBS ${GTSAM_LIB})
+  # GPU VGICP for loop verification: koide3/fast_gicp (0e7ec14) in the colcon src, with
+  # patches/fast_gicp_cuda13.patch on CUDA 13, built with
+  # --cmake-args -DBUILD_VGICP_CUDA=ON -DBUILD_apps=OFF -DCUDA_NVCC_FLAGS=-arch=sm_87
+  #   -DCMAKE_CXX_FLAGS=-I/usr/local/cuda/include/cccl
+  find_package(fast_gicp REQUIRED)
+  include_directories(${fast_gicp_INCLUDE_DIRS})
+  set(LIO_SLAM_LIBS ${GTSAM_LIB} ${fast_gicp_LIBRARIES})
   if(TBB_LIB)
     list(APPEND LIO_SLAM_LIBS ${TBB_LIB})
   endif()
@@ -170,6 +177,7 @@ if(EXISTS "${UNITREE_SDK_LIB}")
   endif()
   ament_target_dependencies(lidar_mesh_composite_node
     rclcpp
+    diagnostic_msgs
     sensor_msgs
     geometry_msgs
     nav_msgs
@@ -228,6 +236,7 @@ if(EXISTS "${UNITREE_SDK_LIB}")
   )
   ament_target_dependencies(fast_lio_replay
     rclcpp
+    diagnostic_msgs
     sensor_msgs
     nav_msgs
   )

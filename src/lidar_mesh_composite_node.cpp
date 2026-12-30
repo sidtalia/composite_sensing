@@ -223,6 +223,7 @@ void LidarMeshCompositeNode::start_pipeline()
     const Eigen::Isometry3d T_imu_lidar = T_lidar_imu.inverse();
     lio_cfg.lidar_T_wrt_imu = T_imu_lidar.translation();
     lio_cfg.lidar_R_wrt_imu = T_imu_lidar.linear();
+    lio_cfg.deskew = deskew_enable_;
     lio_cfg.point_noise_std_m = static_cast<float>(
       declare_parameter<double>("fast_lio.point_noise_std_m", 0.0));
     lio_cfg.point_noise_seed = static_cast<uint32_t>(
@@ -239,12 +240,22 @@ void LidarMeshCompositeNode::start_pipeline()
       declare_parameter<std::string>(
         "fast_lio.slam_path_topic", "/lidar_inertial/slam_path"),
       10);
+    slam_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(
+      declare_parameter<std::string>(
+        "fast_lio.slam_odom_topic", "/lidar_inertial/slam_odom"),
+      10);
     slam_ = std::make_unique<LioSlam>(
       T_imu_lidar,
       [this](const std::vector<SlamPose> & poses) {
+        std::vector<Eigen::Isometry3d> T(poses.size());
+        std::transform(
+          poses.begin(), poses.end(), T.begin(), [](const auto & p) {return p.T_world_imu;});
+        fast_lio_->correct(T);
         std::lock_guard<std::mutex> lk(slam_mu_);
         slam_poses_ = poses;
-      });
+      },
+      declare_parameter<std::string>("fast_lio.map_dir", ""));
+    slam_ros_ = std::make_unique<LioSlamRos>(*this, *slam_);
   }
 
   if (publish_cloud_) {
@@ -581,7 +592,7 @@ void LidarMeshCompositeNode::emit_lio(const std::vector<FastLioScan> & scans)
       last_cloud_points_ = scan.cloud.points.size();
     }
     if (slam_ && scan.odom.valid) {
-      slam_->push(scan.cloud, scan.odom);
+      slam_->push(scan);
     }
     if (!scan.odom.valid || !lio_odom_pub_) {
       continue;
@@ -603,6 +614,18 @@ void LidarMeshCompositeNode::emit_lio(const std::vector<FastLioScan> & scans)
     msg.pose.covariance = scan.odom.pose_cov;
     msg.twist.covariance = scan.odom.twist_cov;
     lio_odom_pub_->publish(msg);
+    // Same scan in the loop-closed map: steps at loop closures.
+    const Eigen::Isometry3d & T_slam = scan.odom.T_map_imu;
+    const Eigen::Quaterniond q_slam(T_slam.rotation());
+    msg.pose.pose.position.x = T_slam.translation().x();
+    msg.pose.pose.position.y = T_slam.translation().y();
+    msg.pose.pose.position.z = T_slam.translation().z();
+    msg.pose.pose.orientation.x = q_slam.x();
+    msg.pose.pose.orientation.y = q_slam.y();
+    msg.pose.pose.orientation.z = q_slam.z();
+    msg.pose.pose.orientation.w = q_slam.w();
+    msg.pose.covariance[0] = -1.0;  // unknown: pose_cov is FAST-LIO's
+    slam_odom_pub_->publish(msg);
     publish_slam_path();
     if (!lio_announced_) {
       RCLCPP_INFO(
@@ -631,6 +654,7 @@ void LidarMeshCompositeNode::publish_slam_path()
   for (const auto & sp : poses) {
     geometry_msgs::msg::PoseStamped ps;
     ps.header = path.header;
+    ps.header.stamp = rclcpp::Time(sp.stamp_ns);  // each keyframe's own time (the path header is the newest)
     const Eigen::Quaterniond q(sp.T_world_imu.rotation());
     ps.pose.position.x = sp.T_world_imu.translation().x();
     ps.pose.position.y = sp.T_world_imu.translation().y();

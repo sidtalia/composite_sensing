@@ -1,7 +1,13 @@
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <mutex>
 #include <random>
+#include <set>
+#include <thread>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -132,6 +138,453 @@ static int check_scan_context()
   return 0;
 }
 
+// Flat ground with 25 random walls.
+static std::vector<Eigen::Vector3f> make_yard(uint32_t seed)
+{
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> u(-1.f, 1.f);
+  std::vector<Eigen::Vector3f> world;
+  for (float x = -30.f; x <= 30.f; x += 0.25f) {
+    for (float y = -30.f; y <= 30.f; y += 0.25f) {
+      world.emplace_back(x, y, -0.5f);
+    }
+  }
+  for (int w = 0; w < 25; ++w) {  // wall segments, random place and heading, 1-6 m long, 3 m tall
+    const Eigen::Vector2f c(25.f * u(rng), 25.f * u(rng));
+    const float th = 3.2f * u(rng);
+    const Eigen::Vector2f dir(std::cos(th), std::sin(th));
+    const float len = 3.5f + 2.5f * u(rng);
+    for (float s = -len; s <= len; s += 0.1f) {
+      for (float z = -0.5f; z <= 2.5f; z += 0.1f) {
+        world.emplace_back(c.x() + s * dir.x(), c.y() + s * dir.y(), z);
+      }
+    }
+  }
+  return world;
+}
+
+// The yard from this lidar pose, one point per 0.5 m cell, as FAST-LIO hands over.
+static std::vector<std::array<float, 3>> scan_at(
+  const std::vector<Eigen::Vector3f> & world, const Eigen::Isometry3d & T)
+{
+  std::vector<std::array<float, 3>> out;
+  std::set<std::array<int, 3>> cells;
+  const Eigen::Isometry3f inv = T.inverse().cast<float>();
+  for (const auto & p : world) {
+    const Eigen::Vector3f q = inv * p;
+    const Eigen::Vector3i c = (q / 0.5f).array().floor().cast<int>();
+    if (q.norm() < 30.f && cells.insert({c.x(), c.y(), c.z()}).second) {
+      out.push_back({q.x(), q.y(), q.z()});
+    }
+  }
+  return out;
+}
+
+// Drive a 7.5 m circle through walls and posts, with odometry drifting 1 cm per metre in x.
+// Back at the start, the loop must pull the last keyframe toward the truth.
+static int check_loop_closure()
+{
+  const auto world = make_yard(7);
+  std::mutex mu;
+  std::vector<composite_sensing::SlamPose> last;
+  int n_cb = 0;
+  composite_sensing::LioSlam slam(
+    Eigen::Isometry3d::Identity(), [&](const std::vector<composite_sensing::SlamPose> & p) {
+      std::lock_guard<std::mutex> lk(mu);
+      last = p;
+      ++n_cb;
+    });
+  constexpr int kN = 44;  // chord 1.07 m on r = 7.5 m; keyframe kN is back at the start
+  Eigen::Isometry3d truth;
+  Eigen::Isometry3d odom;
+  Eigen::Isometry3d prev = Eigen::Isometry3d::Identity();
+  for (int k = 0; k <= kN; ++k) {
+    const double a = 2.0 * M_PI * k / kN;
+    truth = Eigen::Isometry3d::Identity();
+    truth.translation() = Eigen::Vector3d(7.5 * std::sin(a), 7.5 - 7.5 * std::cos(a), 0.0);
+    truth.linear() = Eigen::AngleAxisd(a, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    odom = truth;
+    odom.translation().x() += 0.01 * k;
+    composite_sensing::FastLioScan scan;
+    scan.down = scan_at(world, truth);
+    scan.keyframe = k;
+    // As FAST-LIO does: its map holds the graph's pose of the last keyframe, its own new pose is
+    // normalised. Rounding errors must not grow through this loop.
+    const Eigen::Isometry3d map_prev = k > 0 ? last.back().T_world_imu : odom;
+    const Eigen::Isometry3d now = map_prev * prev.inverse() * odom;
+    scan.T_prev_kf = map_prev.inverse() * composite_sensing::iso_pose(
+      now.translation(), Eigen::Quaterniond(now.linear()));
+    prev = odom;
+    scan.odom.valid = true;
+    scan.odom.stamp_ns = k;
+    scan.odom.T_map_imu = odom;
+    scan.odom.position = odom.translation();
+    scan.odom.orientation = Eigen::Quaterniond(odom.linear());
+    slam.push(scan);
+    for (int t = 0; t < 30000; ++t) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (n_cb > k) {
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  const Eigen::Matrix3d R_last = last.back().T_world_imu.linear();
+  if ((R_last.transpose() * R_last - Eigen::Matrix3d::Identity()).norm() > 1e-9) {
+    std::fprintf(stderr, "fast-lio slam: keyframe rotations drift away from orthonormal\n");
+    return 1;
+  }
+  const double e_odom = (odom.translation() - truth.translation()).norm();
+  const double e_slam = last.size() == kN + 1 ?
+    (last.back().T_world_imu.translation() - truth.translation()).norm() : 1e9;
+  if (e_slam > 0.5 * e_odom) {
+    std::fprintf(
+      stderr, "fast-lio slam: loop not closed, keyframes=%zu odom err=%.3f slam err=%.3f\n",
+      last.size(), e_odom, e_slam);
+    return 1;
+  }
+  return 0;
+}
+
+// Save a map, reboot elsewhere in it in another world frame, and get located. A frozen GPS must not
+// save, another yard must not be located, a broken file must not stop the session.
+static int check_reboot()
+{
+  namespace fs = std::filesystem;
+  using composite_sensing::LioSlamStatus;
+  const fs::path dir = fs::temp_directory_path() / "fast_lio_self_check_maps";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const auto yard = make_yard(7);
+  const auto other = make_yard(8);
+  // F: truth -> this session's world, tilted as FAST-LIO's is. Negative radius: backwards, turned by 2 rad.
+  // gps: 0 none, 1 frozen, 2 good.
+  const auto drive = [&](
+    const std::vector<Eigen::Vector3f> & world, const Eigen::Isometry3d & F, double start,
+    double radius, int n, int gps)
+    {
+      std::mt19937 rng(5);
+      std::normal_distribution<double> noise(0.0, 0.2);
+      std::atomic<int> n_cb{0};
+      composite_sensing::LioSlam slam(
+        Eigen::Isometry3d::Identity(),
+        [&](const std::vector<composite_sensing::SlamPose> &) {++n_cb;}, dir.string());
+      Eigen::Isometry3d prev = Eigen::Isometry3d::Identity();
+      for (int k = 0; k < n; ++k) {
+        const double a = start + 1.05 * k / radius;
+        Eigen::Isometry3d truth = Eigen::Isometry3d::Identity();
+        truth.translation() = Eigen::Vector3d(
+          std::abs(radius) * std::sin(a), -std::abs(radius) * std::cos(a), 0.0);
+        truth.linear() = Eigen::AngleAxisd(
+          radius > 0.0 ? a : a + 2.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        composite_sensing::FastLioScan scan;
+        scan.down = scan_at(world, truth);
+        scan.keyframe = k;
+        scan.odom.valid = true;
+        scan.odom.stamp_ns = 1000000000LL * (k + 1);
+        scan.odom.T_map_imu = F * truth;
+        scan.odom.orientation = Eigen::Quaterniond(scan.odom.T_map_imu.linear());
+        scan.odom.gravity = F.linear() * Eigen::Vector3d(0.0, 0.0, -9.81);
+        scan.T_prev_kf = k > 0 ? prev.inverse() * scan.odom.T_map_imu : prev;
+        prev = scan.odom.T_map_imu;
+        if (gps > 0) {  // east/north = truth turned by 0.7 rad
+          const Eigen::Vector3d e = gps == 1 ? Eigen::Vector3d::Zero() :
+            Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitZ()) * truth.translation();
+          slam.push_gps(
+            {scan.odom.stamp_ns, 47.65 + (e.y() + noise(rng)) / 111180.0,
+              -122.3 + (e.x() + noise(rng)) / 75130.0, 40.0, 0.7, true});
+        }
+        slam.push(scan);
+        for (int t = 0; t < 30000 && n_cb <= k; ++t) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the save after the last one
+      return slam.status();
+    };
+  const auto files = [&] {return std::distance(fs::directory_iterator(dir), {});};
+  Eigen::Isometry3d Fa = Eigen::Isometry3d::Identity();
+  Fa.linear() = (Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitX()) *
+    Eigen::AngleAxisd(0.5, Eigen::Vector3d::UnitZ())).toRotationMatrix();
+  Eigen::Isometry3d Fb = Eigen::Isometry3d::Identity();
+  Fb.linear() = (Eigen::AngleAxisd(-0.3, Eigen::Vector3d::UnitY()) *
+    Eigen::AngleAxisd(2.5, Eigen::Vector3d::UnitZ())).toRotationMatrix();
+  Fb.translation() = Eigen::Vector3d(40.0, -7.0, 2.0);
+
+  const LioSlamStatus frozen = drive(yard, Fa, 0.0, 12.0, 25, 1);
+  const auto n_frozen = files();
+  const LioSlamStatus saved = drive(yard, Fa, 0.0, 12.0, 75, 2);
+  const auto n_saved = files();
+  const LioSlamStatus lost = drive(other, Fb, 2.0, -11.0, 25, 0);
+  const LioSlamStatus found = drive(yard, Fb, 2.0, -11.0, 25, 0);
+  const auto n_found = files();
+  const double geo_err = Eigen::AngleAxisd(
+    saved.geo.T_enu_map.linear() * Fa.linear() *
+    Eigen::AngleAxisd(-0.7, Eigen::Vector3d::UnitZ())).angle();
+  const Eigen::Isometry3d E = (Fb * Fa.inverse()).inverse() * found.T_map_old;
+  const double e_t = (E * Fa.translation() - Fa.translation()).norm();
+  const double e_r = Eigen::AngleAxisd(E.linear()).angle();
+  for (const auto & f : fs::directory_iterator(dir)) {
+    fs::resize_file(f, fs::file_size(f) / 2);
+  }
+  const LioSlamStatus broken = drive(yard, Fb, 2.0, -11.0, 5, 0);
+  fs::remove_all(dir);
+  if (frozen.locate != "no map" || n_frozen != 0 || n_saved != 1 || geo_err > 0.05 ||
+    lost.locate != "searching" || found.locate != "located" || n_found != 1 || e_t > 0.3 ||
+    e_r > 0.03 || broken.locate != "no map")
+  {
+    std::fprintf(
+      stderr, "fast-lio reboot: frozen gps '%s' files=%ld; saved '%s' files=%ld heading err=%.3f; "
+      "other yard '%s'; reboot '%s' files=%ld err=%.3f m %.3f rad; broken '%s'\n",
+      frozen.save.c_str(), static_cast<long>(n_frozen), saved.save.c_str(),
+      static_cast<long>(n_saved), geo_err, lost.locate.c_str(), found.locate.c_str(),
+      static_cast<long>(n_found), e_t, e_r, broken.locate.c_str());
+    return 1;
+  }
+  return 0;
+}
+
+// Drive 1 m/s down a room. Halfway, move the whole map: the smooth pose must carry on along the
+// truth, and the map pose must be the moved one. Fails if map and filter state move differently.
+static int check_correct()
+{
+  std::vector<Eigen::Vector3f> room;
+  for (float a = -6.f; a <= 12.f; a += 0.3f) {
+    for (float b = -4.f; b <= 4.f; b += 0.3f) {
+      room.emplace_back(a, b, -1.f);
+      room.emplace_back(a, -4.f, 0.4f * (b + 4.f) - 1.f);
+      room.emplace_back(a, 4.f, 0.4f * (b + 4.f) - 1.f);
+      room.emplace_back(-6.f, b, 0.12f * (a + 6.f) - 1.f);
+      room.emplace_back(12.f, b, 0.12f * (a + 6.f) - 1.f);
+    }
+  }
+  composite_sensing::FastLioOdometry lio{composite_sensing::FastLioConfig{}};
+  Eigen::Isometry3d C = Eigen::Isometry3d::Identity();
+  std::vector<Eigen::Isometry3d> kf;  // map pose of each keyframe
+  double err = 0.0;
+  double err_map = 0.0;
+  int n_after = 0;
+  for (int s = 0; s < 60; ++s) {
+    const int64_t beg = 1000000000LL + s * 100000000LL;
+    std::vector<composite_sensing::LidarImuSample> imu(20);
+    for (int i = 0; i < 20; ++i) {
+      imu[static_cast<size_t>(i)].timestamp_ns = beg + i * 5000000LL;
+      imu[static_cast<size_t>(i)].az = 9.81f;
+    }
+    composite_sensing::LidarFrame cloud;
+    cloud.timestamp_ns = beg;
+    const float x = 0.1f * static_cast<float>(std::max(0, s - 5));
+    for (const auto & p : room) {
+      composite_sensing::LidarPoint q;
+      q.x = p.x() - x;
+      q.y = p.y();
+      q.z = p.z();
+      q.time_offset_s = 0.09f;  // the whole scan at its end: no motion inside it
+      cloud.points.push_back(q);
+    }
+    auto out = lio.push_imu(imu);
+    for (auto & o : lio.push_cloud(cloud)) {
+      out.push_back(std::move(o));
+    }
+    for (const auto & o : out) {
+      if (o.keyframe >= 0) {
+        kf.push_back(o.odom.T_map_imu);
+      }
+      if (n_after > 0 || s == 59) {
+        err = std::max(err, (o.odom.position - Eigen::Vector3d(
+          std::round((static_cast<double>(o.odom.stamp_ns) * 1e-9 - 1.09) * 10.0 - 5.0) * 0.1,
+          0.0, 0.0)).norm());
+        const Eigen::Isometry3d want = C * composite_sensing::iso_pose(
+          o.odom.position, o.odom.orientation);
+        err_map = std::max(err_map, (want.translation() - o.odom.T_map_imu.translation()).norm());
+        ++n_after;
+      }
+    }
+    if (s == 35) {
+      C.linear() = Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      C.translation() = Eigen::Vector3d(1.0, 2.0, 0.1);
+      std::vector<Eigen::Isometry3d> moved;
+      for (const auto & T : kf) {
+        moved.push_back(C * T);
+      }
+      lio.correct(moved);
+      n_after = 1;
+    }
+  }
+  if (kf.size() < 4 || n_after < 20 || err > 0.1 || err_map > 1e-3) {
+    std::fprintf(
+      stderr, "fast-lio correct: keyframes=%zu scans=%d smooth err=%.3f map err=%.4f\n",
+      kf.size(), n_after, err, err_map);
+    return 1;
+  }
+  return 0;
+}
+
+// Turn at 1 rad/s. deskew=false must return the points as they came in, deskew=true must move them.
+static int check_deskew_flag()
+{
+  double moved[2] = {0.0, 0.0};
+  for (int on = 0; on < 2; ++on) {
+    composite_sensing::FastLioConfig cfg;
+    cfg.deskew = on == 1;
+    composite_sensing::FastLioOdometry lio(cfg);
+    for (int s = 0; s < 12; ++s) {
+      const int64_t beg = 1000000000LL + s * 100000000LL;
+      std::vector<composite_sensing::LidarImuSample> imu(20);
+      for (int i = 0; i < 20; ++i) {
+        imu[static_cast<size_t>(i)].timestamp_ns = beg + i * 5000000LL;
+        imu[static_cast<size_t>(i)].az = 9.81f;
+        imu[static_cast<size_t>(i)].gz = s < 4 ? 0.f : 1.f;
+      }
+      composite_sensing::LidarFrame cloud;
+      cloud.timestamp_ns = beg;
+      double sum_in = 0.0;
+      for (int k = 0; k < 900; ++k) {
+        composite_sensing::LidarPoint q;
+        q.x = 5.f + 0.01f * static_cast<float>(k % 30);
+        q.y = 0.2f * static_cast<float>(k / 30);
+        q.z = -1.f;
+        q.time_offset_s = 0.0001f * static_cast<float>(k);
+        cloud.points.push_back(q);
+        sum_in += q.y;
+      }
+      auto out = lio.push_imu(imu);
+      for (auto & o : lio.push_cloud(cloud)) {
+        out.push_back(std::move(o));
+      }
+      for (const auto & o : out) {
+        double sum = 0.0;
+        for (const auto & p : o.cloud.points) {
+          sum += p.y;
+        }
+        // Scan 4 holds the instant 0 -> 1 rad/s step, which FAST-LIO averages over one IMU gap.
+        if (s > 4 && o.cloud.points.size() == cloud.points.size()) {
+          moved[on] = std::max(moved[on], std::fabs(sum - sum_in) / 900.0);
+        }
+      }
+    }
+  }
+  if (moved[0] > 1e-3 || moved[1] < 0.05) {
+    std::fprintf(
+      stderr, "fast-lio deskew flag: mean shift off=%.4f m, on=%.4f m\n", moved[0], moved[1]);
+    return 1;
+  }
+  return 0;
+}
+
+// Drive 30 m down a corridor and back with a 14 m map window. At the far end, with the start parked,
+// move the whole map. Parked points that come back in the wrong place, or not at all, make the return
+// trip map the corridor a second time.
+static int check_window()
+{
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<float> u(0.f, 1.f);
+  std::vector<Eigen::Vector3f> world;
+  for (float x = -12.f; x <= 42.f; x += 0.25f) {
+    for (float s = 0.f; s <= 6.f; s += 0.25f) {
+      world.emplace_back(x, s - 3.f, -1.f);
+      world.emplace_back(x, -3.f, 0.5f * s - 1.f);
+      world.emplace_back(x, 3.f, 0.5f * s - 1.f);
+    }
+  }
+  for (float x = -11.f; x <= 42.f; x += 2.f + u(rng)) {  // buttresses, so that x is observable
+    const float side = u(rng) < 0.5f ? -1.f : 1.f;
+    for (float s = 0.f; s <= 1.5f; s += 0.2f) {
+      for (float z = -1.f; z <= 2.f; z += 0.2f) {
+        world.emplace_back(x, side * (3.f - s), z);
+      }
+    }
+  }
+  const char * log = "/tmp/fast_lio_self_check_window.csv";
+  std::remove(log);
+  setenv("LIO_MAP_LOG", log, 1);
+  composite_sensing::FastLioConfig cfg;
+  cfg.det_range = 10.f;
+  cfg.map_radius = 14.0;
+  composite_sensing::FastLioOdometry lio{cfg};
+  std::vector<Eigen::Isometry3d> kf;
+  double err = 0.0;
+  constexpr int kTurn = 155;
+  for (int s = 0; s < 2 * kTurn; ++s) {
+    const int64_t beg = 1000000000LL + s * 100000000LL;
+    // x = 15 m * (1 - cos), out and back once, after 1 s at rest.
+    const double w = M_PI / (0.1 * (kTurn - 10));
+    const auto phase = [&](int64_t t) {
+        return w * std::max(0.0, static_cast<double>(t - 1000000000LL) * 1e-9 - 1.0);
+      };
+    const double x = 15.0 * (1.0 - std::cos(phase(beg + 90000000LL)));
+    std::vector<composite_sensing::LidarImuSample> imu(20);
+    for (int i = 0; i < 20; ++i) {
+      auto & m = imu[static_cast<size_t>(i)];
+      m.timestamp_ns = beg + i * 5000000LL;
+      const double ph = phase(m.timestamp_ns);
+      m.ax = ph > 0.0 ? static_cast<float>(15.0 * w * w * std::cos(ph)) : 0.f;
+      m.az = 9.81f;
+    }
+    composite_sensing::LidarFrame cloud;
+    cloud.timestamp_ns = beg;
+    for (const auto & p : world) {
+      composite_sensing::LidarPoint q;
+      q.x = p.x() - static_cast<float>(x);
+      q.y = p.y();
+      q.z = p.z();
+      q.time_offset_s = 0.09f;
+      if (std::hypot(q.x, q.y, q.z) < 10.f) {
+        cloud.points.push_back(q);
+      }
+    }
+    auto out = lio.push_imu(imu);
+    for (auto & o : lio.push_cloud(cloud)) {
+      out.push_back(std::move(o));
+    }
+    for (const auto & o : out) {
+      err = std::max(err, (o.odom.position - Eigen::Vector3d(x, 0.0, 0.0)).norm());
+      if (o.keyframe >= 0) {
+        kf.push_back(o.odom.T_map_imu);
+        lio.correct(kf);
+      }
+    }
+    if (s == kTurn) {
+      Eigen::Isometry3d C = Eigen::Isometry3d::Identity();
+      C.linear() = Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      C.translation() = Eigen::Vector3d(1.0, 2.0, 0.1);
+      for (auto & T : kf) {
+        T = C * T;
+      }
+      lio.correct(kf);
+    }
+  }
+  unsetenv("LIO_MAP_LOG");
+  size_t at_turn = 0;
+  size_t last = 0;
+  size_t max_parked = 0;
+  if (std::FILE * f = std::fopen(log, "r")) {
+    size_t n, tree, late, parked;
+    double shift;
+    while (std::fscanf(
+        f, "%zu,%zu,%zu,%lf,%*f,%*f,%*f,%*f,%*f,%zu%*[^\n]", &n, &tree, &late, &shift, &parked) == 5)
+    {
+      last = tree + parked;
+      max_parked = std::max(max_parked, parked);
+      if (shift > 1.0) {
+        at_turn = last;
+      }
+    }
+    std::fclose(f);
+  }
+  // Working: 1.10x the points. Never brought back: 1.5x. The pose error is 0.245 without a window too.
+  if (max_parked < 1000 || at_turn == 0 || last > at_turn * 5 / 4 || err > 0.4) {
+    std::fprintf(
+      stderr, "fast-lio window: parked=%zu points at the turn=%zu back home=%zu err=%.3f\n",
+      max_parked, at_turn, last, err);
+    return 1;
+  }
+  return 0;
+}
+
 // Stationary IMU + a floor of points. Fails if the deskew/odom pipe never returns.
 int main()
 {
@@ -145,6 +598,21 @@ int main()
     return rc;
   }
   if (const int rc = check_scan_context()) {
+    return rc;
+  }
+  if (const int rc = check_loop_closure()) {
+    return rc;
+  }
+  if (const int rc = check_reboot()) {
+    return rc;
+  }
+  if (const int rc = check_correct()) {
+    return rc;
+  }
+  if (const int rc = check_deskew_flag()) {
+    return rc;
+  }
+  if (const int rc = check_window()) {
     return rc;
   }
   composite_sensing::FastLioConfig cfg;

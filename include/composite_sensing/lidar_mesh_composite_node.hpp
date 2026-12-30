@@ -22,6 +22,7 @@
 #include "composite_sensing/cloud_deskew.hpp"
 #include "composite_sensing/fast_lio_odometry.hpp"
 #include "composite_sensing/lio_slam.hpp"
+#include "composite_sensing/lio_slam_ros.hpp"
 #include "composite_sensing/lidar_device.hpp"
 
 namespace composite_sensing
@@ -111,6 +112,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr environment_temp_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr lio_odom_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr slam_path_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr slam_odom_pub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   std::unique_ptr<FastLioOdometry> fast_lio_;
 
@@ -132,6 +134,7 @@ private:
   std::mutex slam_mu_;
   std::vector<SlamPose> slam_poses_;
   std::unique_ptr<LioSlam> slam_;
+  std::unique_ptr<LioSlamRos> slam_ros_;
 };
 
 }  // namespace composite_sensing
