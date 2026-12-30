@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,23 @@ struct LatestSlot
     last_seq = seq;
     return true;
   }
+
+  /** As wait_new, but also returns false after `timeout` without a new sample. */
+  bool wait_new_for(
+    uint64_t & last_seq, T & out, const std::atomic<bool> & running,
+    std::chrono::milliseconds timeout)
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait_for(lock, timeout, [&] {
+        return !running.load(std::memory_order_relaxed) || (valid && seq != last_seq);
+      });
+    if (!running.load(std::memory_order_relaxed) || !valid || seq == last_seq) {
+      return false;
+    }
+    out = data;
+    last_seq = seq;
+    return true;
+  }
 };
 
 struct ImuSample
@@ -109,16 +127,17 @@ struct BaroSample
 
 struct GpsSample
 {
+  static constexpr float kUnknownAccM = 99.0f;
   rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
   /** AP GPS_RAW_INT.time_usec (boot µs of last fix); used for freshness gating. */
   uint64_t time_usec{0};
   double lat_deg{0}, lon_deg{0};
   float alt_m{0};
-  float eph_m{0}, epv_m{0};
+  float eph_m{kUnknownAccM}, epv_m{kUnknownAccM};  // receiver's own 1-sigma estimate, m
+  float hdop{99.99f};
   float vel_m_s{0}, cog_deg{0};
   uint8_t fix_type{0};
   uint8_t satellites_visible{0};
-  uint16_t hdop_cdeg{0};  // GPS_RAW_INT eph is already cm; keep raw hAcc if present
 };
 
 struct RcSample
@@ -157,15 +176,6 @@ struct ExtNavSample
   float vel_enu[3]{0, 0, 0};
   float quat_wxyz[4]{1, 0, 0, 0};  // ENU
   bool has_vel{false};
-};
-
-/** Lidar-ICP (or other) absolute pose in map/ENU used to align VSLAM. */
-struct IcpOriginSample
-{
-  rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
-  float pos_enu[3]{0, 0, 0};
-  float quat_wxyz[4]{1, 0, 0, 0};
-  bool valid{false};
 };
 
 struct ApLocalPoseSample
@@ -298,7 +308,6 @@ struct FcuBus
   LatestSlot<RcSample> rc;
   LatestSlot<FcuStateSample> state;
   LatestSlot<ExtNavSample> ext_nav;
-  LatestSlot<IcpOriginSample> icp_origin;
   LatestSlot<ApLocalPoseSample> ap_local;
   LatestSlot<ManualControlCmd> manual_cmd;
   LatestSlot<VescSample> vesc;

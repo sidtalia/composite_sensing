@@ -143,10 +143,18 @@ MeshPfNode::MeshPfNode(const rclcpp::NodeOptions & options)
 : Node("mesh_pf", options)
 {
   declare_params();
-  if (map_file_.empty()) {
-    throw std::runtime_error("mesh_pf: map_file is required");
+  health_ = std::make_unique<HealthPublisher>(*this, "mesh_pf", [this] {return health();});
+  // Without a map the node stays up to say so.
+  try {
+    if (map_file_.empty()) {
+      throw std::runtime_error("no map: map_file is empty");
+    }
+    pf_.configure(fill_localizer_config());
+  } catch (const std::exception & e) {
+    start_error_ = e.what();
+    RCLCPP_ERROR(get_logger(), "mesh_pf is not running: %s", e.what());
+    return;
   }
-  pf_.configure(fill_localizer_config());
 
   if (init_from_tf_ && init_tf_child_.empty()) {
     init_tf_child_ = odom_frame_;
@@ -231,6 +239,38 @@ MeshPfNode::MeshPfNode(const rclcpp::NodeOptions & options)
     publish_tf_ ? " /tf_static" : " (off)",
     seed_note.c_str(),
     wait_for_aruco_hunt_ ? " wait_aruco" : "");
+}
+
+std::string MeshPfNode::health() const
+{
+  if (!start_error_.empty()) {
+    return start_error_;
+  }
+  if (waiting_for_hunt_) {
+    return "waiting for the ArUco registration";
+  }
+  const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_cloud_).count();
+  if (age > 1.0) {
+    return "no cloud on " + cloud_topic_;
+  }
+  if (!seeded_) {
+    return "waiting for a start pose (" + init_tf_parent_ + " <- " + init_tf_child_ + ")";
+  }
+  if (!have_last_odom_) {
+    return "no odometry (" + odom_frame_ + " <- " + base_frame_ + ")";
+  }
+  const auto t = pf_.last_timing();
+  if (t.relocalizing) {
+    return "lost, searching the map";
+  }
+  if (t.log_conf_per_beam < mushr_.kidnap_log_conf_per_beam) {  // the filter's own lost threshold
+    char text[96];
+    std::snprintf(
+      text, sizeof(text), "poor match to the map: %.2f per beam, limit %.2f", t.log_conf_per_beam,
+      mushr_.kidnap_log_conf_per_beam);
+    return text;
+  }
+  return "";
 }
 
 void MeshPfNode::declare_params()
@@ -440,6 +480,7 @@ std::vector<OdomStep> MeshPfNode::lookup_odom_steps(const rclcpp::Time & stamp)
 
 void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
+  last_cloud_ = std::chrono::steady_clock::now();
   if (!msg || waiting_for_hunt_) {
     return;
   }

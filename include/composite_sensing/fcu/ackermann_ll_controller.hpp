@@ -6,9 +6,11 @@
 #include <string>
 
 #include <ackermann_msgs/msg/ackermann_drive_stamped.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <rclcpp/node.hpp>
 
 #include "composite_sensing/fcu/fcu_slots.hpp"
+#include "composite_sensing/fcu/hold_mode.hpp"
 #include "composite_sensing/fcu/low_level_controller.hpp"
 #include "composite_sensing/fcu/safety.hpp"
 
@@ -58,13 +60,19 @@ public:
     float throttle_pwm_zero{1500.0f};
     /** RC ch2 PWM at wheelspeed_max. Typical stick-high = 2000. */
     float throttle_pwm_full{2000.0f};
+    HoldMode::Params hold;
+    /** Oldest planner command, VESC sample and IMU sample that may still drive the car. */
+    double input_timeout_s{0.1};
+    /** Oldest RC message (50 Hz, but it shares the FCU link with everything else). */
+    double rc_timeout_s{0.5};
+    /** Hold in auto once the lidar node has not said it is healthy for this long. 0 = do not ask. */
+    double lidar_timeout_s{1.0};
   };
 
   struct ManualCommand
   {
     float steering_norm{0.0f};
     float throttle_duty{0.0f};
-    bool active{false};
     bool intervention{false};
     float wheelspeed_setpoint{0.0f};
     float steering_setpoint{0.0f};
@@ -78,16 +86,25 @@ public:
   void update_rc(const RcSample & rc) override;
   void update_mode(const FcuStateSample & state) override;
   void update_auto(float steering_rad, float speed_mps);
-  LlStatus tick_imu(const ImuSample & imu) override;
+  LlStatus tick_imu(const ImuSample & imu) override {return tick(&imu, steady_s());}
+  LlStatus tick_no_imu() override {return tick(nullptr, steady_s());}
+  std::string health() const override;
+  void update_lidar_ok();
   bool plant_feedback(float & steering_rad, float & wheelspeed_mps) const override;
 
-  /** Wire autonomy + /control_limits (VESC comes from FcuBus). */
+  /** Wire autonomy, lidar health and /control_limits (VESC comes from FcuBus). */
   void setup_subscriptions(rclcpp::Node & node);
 
 private:
-  ManualCommand compute(const ImuSample & imu);
+  static double steady_s();
+  /** imu null = none came in time. */
+  LlStatus tick(const ImuSample * imu, double now_s);
+  /** Hold flags from the age and content of the inputs. Needs mu_. */
+  bool update_hold(const ImuSample * imu, double now_s);
+  LlStatus hold_status(double now_s) const;
+  void send(float steering_norm, float throttle_duty);
+  ManualCommand compute();
   void lpf(const Vec3 & measurement, Vec3 & estimate);
-  void rpy_from_quat_wxyz(float w, float x, float y, float z);
   float speed_controller(float wheelspeed_setpoint);
   float steering_limiter(float steering_setpoint, bool & intervention);
 
@@ -101,18 +118,26 @@ private:
   bool guided_{false};
   Vec3 rot_bf_;
   Vec3 acc_bf_;
-  Vec3 rpy_;
+  float roll_{0.0f};
   float semi_steering_{0.0f};
   float semi_wheelspeed_{0.0f};
   float auto_steering_{0.0f};
   float auto_wheelspeed_{0.0f};
   float auto_wheelspeed_limit_{0.0f};
 
-  bool channel_init_{false};
-  bool vesc_init_{false};
-  bool mode_init_{false};
-  bool imu_init_{false};
-  bool auto_init_{false};
+  HoldMode hold_;
+  /** Arrival time (steady clock) of the last sample of each input. */
+  static constexpr double kNever = -1e9;
+  double auto_t_{kNever};
+  double rc_t_{kNever};
+  double state_t_{kNever};
+  double vesc_t_{kNever};
+  double lidar_ok_t_{kNever};
+  bool auto_nan_{false};
+  bool vesc_nan_{false};
+  bool hold_requested_{false};  // we put ArduPilot in HOLD, so we take it out again
+  double held_t_{kNever};       // last tick on hold
+  bool overriding_{false};      // the last tick sent a command
 
   float max_rated_speed_{0.0f};
   float voltage_input_{0.0f};
@@ -122,6 +147,7 @@ private:
   float last_steering_rad_{0.0f};
 
   rclcpp::Subscription<ackermann_msgs::msg::AckermannDriveStamped>::SharedPtr auto_sub_;
+  rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr health_sub_;
   rclcpp::Publisher<ackermann_msgs::msg::AckermannDriveStamped>::SharedPtr limits_pub_;
 };
 

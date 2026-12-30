@@ -85,6 +85,7 @@ public:
   /** Pure compute path (unit-testable without requiring a live FCU link). */
   HolonomicCommand compute(const ImuSample & imu, const rclcpp::Time & now);
   LlStatus tick_imu(const ImuSample & imu) override;
+  LlStatus tick_no_imu() override;
 
   void setup_subscriptions(rclcpp::Node & node);
 

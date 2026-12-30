@@ -23,14 +23,6 @@ find_package(OpenCV REQUIRED COMPONENTS core imgcodecs imgproc)
 
 include_directories(include)
 
-set(UNITREE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../unilidar_sdk/unitree_lidar_sdk")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  set(UNITREE_SDK_LIB_DIR "${UNITREE_SDK_ROOT}/lib/aarch64")
-else()
-  set(UNITREE_SDK_LIB_DIR "${UNITREE_SDK_ROOT}/lib/x86_64")
-endif()
-set(UNITREE_SDK_LIB "${UNITREE_SDK_LIB_DIR}/libunitree_lidar_sdk.a")
-
 # Livox-SDK2 (Mid-360 / Mid-360S). Built separately under ../Livox-SDK2/build.
 set(LIVOX_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../Livox-SDK2")
 set(LIVOX_SDK_INCLUDE "${LIVOX_SDK_ROOT}/include")
@@ -45,7 +37,7 @@ else()
   set(HAVE_LIVOX_SDK OFF)
   message(WARNING
     "Livox-SDK2 not found (expected ${LIVOX_SDK_ROOT}/build/sdk_core/liblivox*). "
-    "Build Livox-SDK2 first; livox backend will fail to link.")
+    "Build Livox-SDK2 first; the lidar node is not built without it.")
 endif()
 
 # Prefer official NVIDIA cuVSLAM SDK under /opt/cuvslam; fall back to Isaac ROS.
@@ -89,6 +81,7 @@ target_include_directories(stereo_composite_modular_node PUBLIC
 )
 ament_target_dependencies(stereo_composite_modular_node
   rclcpp
+  diagnostic_msgs
   sensor_msgs
   geometry_msgs
   nav_msgs
@@ -130,7 +123,7 @@ target_link_libraries(ess_depth_backend PUBLIC
 target_compile_features(ess_depth_backend PUBLIC cxx_std_17)
 
 add_executable(ess_depth_node src/ess_depth_node.cpp)
-ament_target_dependencies(ess_depth_node rclcpp sensor_msgs)
+ament_target_dependencies(ess_depth_node rclcpp diagnostic_msgs sensor_msgs)
 target_link_libraries(ess_depth_node ess_depth_backend)
 target_compile_features(ess_depth_node PUBLIC cxx_std_17)
 
@@ -148,19 +141,24 @@ target_compile_features(test_stereo_depth PRIVATE cxx_std_17)
 find_package(Threads REQUIRED)
 target_link_libraries(test_stereo_depth Threads::Threads)
 
+add_executable(test_hold_mode test/test_hold_mode.cpp)
+target_compile_features(test_hold_mode PRIVATE cxx_std_17)
+
+if(BUILD_TESTING)
+  add_test(NAME stereo_depth COMMAND test_stereo_depth)
+  add_test(NAME hold_mode COMMAND test_hold_mode)
+  add_test(NAME vo_twist COMMAND vo_twist_self_check)
+endif()
+
 # --- Lidar composite (SDK + static TF + FAST-LIO) --------------------
 set(BUILD_LIDAR_MESH_COMPOSITE OFF)
-if(EXISTS "${UNITREE_SDK_LIB}")
+if(HAVE_LIVOX_SDK)
   set(BUILD_LIDAR_MESH_COMPOSITE ON)
-  message(STATUS "lidar_mesh_composite: unitree=${UNITREE_SDK_LIB}")
   set(LIDAR_MESH_SRCS
     src/lidar_mesh_composite_main.cpp
     src/lidar_mesh_composite_node.cpp
-    src/unilidar_lidar_device.cpp
+    src/livox_lidar_device.cpp
   )
-  if(HAVE_LIVOX_SDK)
-    list(APPEND LIDAR_MESH_SRCS src/livox_lidar_device.cpp)
-  endif()
   find_package(PCL REQUIRED COMPONENTS common filters registration)
   find_path(GTSAM_INCLUDE_DIRS gtsam/geometry/Pose3.h
     HINTS /usr/local/include /usr/include)
@@ -195,16 +193,12 @@ if(EXISTS "${UNITREE_SDK_LIB}")
   add_executable(lidar_mesh_composite_node ${LIDAR_MESH_SRCS})
   target_include_directories(lidar_mesh_composite_node PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    ${UNITREE_SDK_ROOT}/include
+    ${LIVOX_SDK_INCLUDE}
     ${PCL_INCLUDE_DIRS}
     ${GTSAM_INCLUDE_DIRS}
     ${FAST_LIO_ROOT}/include
     ${FAST_LIO_ROOT}/include/ikd-Tree
   )
-  if(HAVE_LIVOX_SDK)
-    target_include_directories(lidar_mesh_composite_node PUBLIC ${LIVOX_SDK_INCLUDE})
-    target_compile_definitions(lidar_mesh_composite_node PUBLIC HOUND_HAVE_LIVOX_SDK=1)
-  endif()
   ament_target_dependencies(lidar_mesh_composite_node
     rclcpp
     diagnostic_msgs
@@ -216,7 +210,6 @@ if(EXISTS "${UNITREE_SDK_LIB}")
     tf2_ros
   )
   target_link_libraries(lidar_mesh_composite_node
-    ${UNITREE_SDK_LIB}
     ${PCL_LIBRARIES}
     ${LIO_SLAM_LIBS}
     Eigen3::Eigen
@@ -252,6 +245,9 @@ if(EXISTS "${UNITREE_SDK_LIB}")
     target_link_libraries(fast_lio_self_check OpenMP::OpenMP_CXX)
   endif()
   target_compile_features(fast_lio_self_check PUBLIC cxx_std_17)
+  if(BUILD_TESTING)
+    add_test(NAME fast_lio COMMAND fast_lio_self_check)
+  endif()
   add_executable(fast_lio_replay
     src/fast_lio_replay_node.cpp
     src/fast_lio_odometry.cpp
@@ -281,15 +277,13 @@ if(EXISTS "${UNITREE_SDK_LIB}")
     target_link_libraries(fast_lio_replay OpenMP::OpenMP_CXX)
   endif()
   target_compile_features(fast_lio_replay PUBLIC cxx_std_17)
-  if(HAVE_LIVOX_SDK)
-    target_link_libraries(lidar_mesh_composite_node ${LIVOX_SDK_LIB} pthread)
-    # Livox vendors spdlog. Static-linking it into this executable exports
-    # weak spdlog symbols that interpose ROS rcl_logging_spdlog and abort at
-    # rclcpp::init (~periodic_worker mutex EINVAL / "Invalid argument").
-    if(LIVOX_SDK_LIB MATCHES "\\.a$")
-      target_link_options(lidar_mesh_composite_node PRIVATE
-        "LINKER:--exclude-libs,liblivox_lidar_sdk_static.a")
-    endif()
+  target_link_libraries(lidar_mesh_composite_node ${LIVOX_SDK_LIB} pthread)
+  # Livox vendors spdlog. Static-linking it into this executable exports
+  # weak spdlog symbols that interpose ROS rcl_logging_spdlog and abort at
+  # rclcpp::init (~periodic_worker mutex EINVAL / "Invalid argument").
+  if(LIVOX_SDK_LIB MATCHES "\\.a$")
+    target_link_options(lidar_mesh_composite_node PRIVATE
+      "LINKER:--exclude-libs,liblivox_lidar_sdk_static.a")
   endif()
   target_compile_features(lidar_mesh_composite_node PUBLIC cxx_std_17)
   set_target_properties(
@@ -297,8 +291,7 @@ if(EXISTS "${UNITREE_SDK_LIB}")
     PROPERTIES BUILD_RPATH "/usr/local/lib" INSTALL_RPATH "/usr/local/lib")
 else()
   message(WARNING
-    "lidar_mesh_composite DISABLED (need unilidar_sdk static lib). "
-    "unitree=${UNITREE_SDK_LIB}")
+    "lidar_mesh_composite DISABLED (need Livox-SDK2)")
 endif()
 
 # --- mesh PF (mushr PF on a prior mesh, Vulkan ray query) ---------------------
@@ -343,7 +336,33 @@ if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
     src/mushr_pf_general_backend.cpp
     src/assimp_mesh_load.cpp
     src/vulkan_mesh_raycaster.cpp
+    src/traversable.cpp
   )
+
+  add_executable(make_traversable
+    src/make_traversable.cpp
+    src/traversable.cpp
+    src/assimp_mesh_load.cpp
+    src/vulkan_mesh_raycaster.cpp
+  )
+  target_include_directories(make_traversable PRIVATE include ${CMAKE_CURRENT_BINARY_DIR})
+  target_link_libraries(make_traversable assimp::assimp Eigen3::Eigen Vulkan::Vulkan)
+  target_compile_features(make_traversable PRIVATE cxx_std_17)
+  add_dependencies(make_traversable mesh_pf_rayquery_spv)
+  install(TARGETS make_traversable DESTINATION lib/${PROJECT_NAME})
+  if(BUILD_TESTING)
+    add_executable(test_traversable
+      test/test_traversable.cpp
+      src/traversable.cpp
+      src/assimp_mesh_load.cpp
+      src/vulkan_mesh_raycaster.cpp
+    )
+    target_include_directories(test_traversable PRIVATE include ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_traversable assimp::assimp Eigen3::Eigen Vulkan::Vulkan)
+    target_compile_features(test_traversable PRIVATE cxx_std_17)
+    add_dependencies(test_traversable mesh_pf_rayquery_spv)
+    add_test(NAME traversable COMMAND test_traversable)
+  endif()
 
   add_executable(mesh_pf_node
     src/mesh_pf_main.cpp
@@ -358,6 +377,7 @@ if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
   )
   ament_target_dependencies(mesh_pf_node
     rclcpp
+    diagnostic_msgs
     sensor_msgs
     geometry_msgs
     std_srvs
@@ -519,6 +539,22 @@ if(EXISTS "${INERTIAL_NAV_SHIM}/nav_filter" AND EXISTS "${INERTIAL_NAV_ROS2}/src
       libmavconn
       tf2
       tf2_geometry_msgs
+    )
+
+    ament_add_gtest(test_ackermann_ll_controller
+      test/test_ackermann_ll_controller.cpp
+      src/fcu/ackermann_ll_controller.cpp
+      src/fcu/ll_controller_registry.cpp
+      src/fcu/mavlink_bridge.cpp
+    )
+    target_include_directories(test_ackermann_ll_controller PRIVATE ${mavlink_INCLUDE_DIRS})
+    target_compile_features(test_ackermann_ll_controller PUBLIC cxx_std_17)
+    target_compile_definitions(test_ackermann_ll_controller PRIVATE NOMINMAX)
+    ament_target_dependencies(test_ackermann_ll_controller
+      rclcpp
+      ackermann_msgs
+      diagnostic_msgs
+      libmavconn
     )
   endif()
 else()

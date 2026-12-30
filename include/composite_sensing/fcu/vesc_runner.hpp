@@ -34,13 +34,14 @@ public:
   VescRunner(const VescRunner &) = delete;
   VescRunner & operator=(const VescRunner &) = delete;
 
-  /** Opens serial and starts the poll thread. Throws on connect failure. */
+  /** Starts the poll thread. It opens the port, and reopens it every second while it is dead. */
   void start(FcuBus & bus, const Config & config);
   void stop();
 
 private:
   void on_packet(const vesc_driver::VescPacketConstPtr & packet);
   void on_error(const std::string & error);
+  void connect();
   void loop();
 
   rclcpp::Logger logger_;

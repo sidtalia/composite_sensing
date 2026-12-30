@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -55,8 +57,9 @@ void MavlinkBridge::stop()
   if (!started_.exchange(false) && !fcu_ && !gcs_) {
     return;
   }
-  if (fcu_) {
-    fcu_->close();
+  if (const auto link = fcu_link()) {
+    link->close();
+    std::lock_guard<std::mutex> lock(fcu_mu_);
     fcu_.reset();
   }
   if (gcs_) {
@@ -66,15 +69,48 @@ void MavlinkBridge::stop()
   bus_ = nullptr;
 }
 
+mavconn::MAVConnInterface::Ptr MavlinkBridge::open_fcu()
+{
+  return mavconn::MAVConnInterface::open_url(
+    cfg_.fcu_url, cfg_.system_id, cfg_.component_id,
+    [this](const mavlink::mavlink_message_t * msg, mavconn::Framing framing) {
+      on_fcu_message(msg, framing);
+    });
+}
+
+mavconn::MAVConnInterface::Ptr MavlinkBridge::fcu_link()
+{
+  std::lock_guard<std::mutex> lock(fcu_mu_);
+  return fcu_;
+}
+
+// libmavconn closes a serial port on the first error (USB unplugged, FCU reboot) and leaves it closed.
+void MavlinkBridge::reopen_fcu_if_closed()
+{
+  const auto link = fcu_link();
+  if (!link || link->is_open()) {
+    return;
+  }
+  try {
+    auto fresh = open_fcu();
+    {
+      std::lock_guard<std::mutex> lock(fcu_mu_);
+      fcu_ = std::move(fresh);
+    }
+    boot_done_ = false;  // a rebooted FCU has lost the stream rates
+    RCLCPP_WARN(logger_, "FCU link reopened: %s", cfg_.fcu_url.c_str());
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR_THROTTLE(
+      logger_, *clock_, 5000, "FCU link closed, cannot reopen %s: %s", cfg_.fcu_url.c_str(), e.what());
+  }
+}
+
 void MavlinkBridge::open_links()
 {
   try {
-    fcu_ = mavconn::MAVConnInterface::open_url(
-      cfg_.fcu_url, cfg_.system_id, cfg_.component_id);
-    fcu_->message_received_cb = [this](const mavlink::mavlink_message_t * msg,
-        mavconn::Framing framing) {
-        on_fcu_message(msg, framing);
-      };
+    auto link = open_fcu();
+    std::lock_guard<std::mutex> lock(fcu_mu_);
+    fcu_ = std::move(link);
   } catch (const std::exception & e) {
     RCLCPP_FATAL(
       logger_, "Failed to open fcu_url=%s: %s", cfg_.fcu_url.c_str(), e.what());
@@ -100,11 +136,12 @@ void MavlinkBridge::open_links()
 
 void MavlinkBridge::send_to_fcu(const mavlink::Message & msg)
 {
-  if (!fcu_) {
+  const auto link = fcu_link();
+  if (!link || !link->is_open()) {
     return;
   }
   try {
-    fcu_->send_message_ignore_drop(msg);
+    link->send_message_ignore_drop(msg);
   } catch (const std::exception & e) {
     RCLCPP_WARN_THROTTLE(
       logger_, *clock_, 2000, "FCU send drop: %s", e.what());
@@ -141,8 +178,13 @@ void MavlinkBridge::on_fcu_message(
   if (framing != mavconn::Framing::ok || msg == nullptr || bus_ == nullptr) {
     return;
   }
-  fcu_seen_ = true;
   maybe_forward_to_gcs(*msg);
+  // The link also carries other systems (radio, gimbal, a ground station behind the FCU). Only the
+  // autopilot may set the mode, the clock or the sensors here.
+  if (msg->sysid != cfg_.target_system || msg->compid != cfg_.target_component) {
+    return;
+  }
+  fcu_seen_ = true;
 
   switch (msg->msgid) {
     case mavlink::minimal::msg::HEARTBEAT::MSG_ID:
@@ -187,7 +229,8 @@ void MavlinkBridge::on_fcu_message(
 void MavlinkBridge::on_gcs_message(
   const mavlink::mavlink_message_t * msg, mavconn::Framing framing)
 {
-  if (framing != mavconn::Framing::ok || msg == nullptr || !fcu_) {
+  const auto link = fcu_link();
+  if (framing != mavconn::Framing::ok || msg == nullptr || !link || !link->is_open()) {
     return;
   }
   if (cfg_.gcs_block_stream_requests &&
@@ -196,7 +239,7 @@ void MavlinkBridge::on_gcs_message(
     return;
   }
   try {
-    fcu_->send_message_ignore_drop(msg);
+    link->send_message_ignore_drop(msg);
   } catch (...) {
   }
 }
@@ -214,8 +257,7 @@ void MavlinkBridge::handle_heartbeat(const mavlink::mavlink_message_t & msg)
     (hb.base_mode &
     static_cast<uint8_t>(mavlink::minimal::MAV_MODE_FLAG::SAFETY_ARMED)) != 0;
   const uint32_t mode = hb.custom_mode;
-  // Copter GUIDED=4; Rover/Plane GUIDED=15 — LL still needs RC switch.
-  st.guided = st.armed && (mode == 4U || mode == 15U);
+  st.guided = st.armed && mode == 15U;  // Rover GUIDED. Rover 4 is HOLD (Copter's GUIDED).
   st.system_status = static_cast<uint8_t>(hb.system_status);
   st.mode = std::to_string(mode);
   bus_->state.write(st);
@@ -298,19 +340,22 @@ void MavlinkBridge::handle_gps_raw(const mavlink::mavlink_message_t & msg)
   mavlink::common::msg::GPS_RAW_INT g{};
   mavlink::MsgMap map(&msg);
   g.deserialize(map);
-  // Stream may be 200 Hz; only publish a new fix when AP's fix time advances.
-  if (g.time_usec != 0 && g.time_usec == last_gps_time_usec_) {
+  // Stream may be 200 Hz; only publish a new fix when AP's fix time advances, or the fix is lost.
+  if (g.time_usec != 0 && g.time_usec == last_gps_time_usec_ && g.fix_type == last_gps_fix_type_) {
     return;
   }
   last_gps_time_usec_ = g.time_usec;
+  last_gps_fix_type_ = g.fix_type;
   GpsSample s;
   s.stamp = now();
   s.time_usec = g.time_usec;
   s.lat_deg = g.lat * 1e-7;
   s.lon_deg = g.lon * 1e-7;
   s.alt_m = g.alt * 1e-3f;
-  s.eph_m = g.eph * 1e-2f;
-  s.epv_m = g.epv * 1e-2f;
+  // eph/epv are HDOP/VDOP * 100, not metres; h_acc/v_acc (MAVLink 2) are mm, 0 = not reported.
+  s.eph_m = g.h_acc > 0 ? g.h_acc * 1e-3f : GpsSample::kUnknownAccM;
+  s.epv_m = g.v_acc > 0 ? g.v_acc * 1e-3f : GpsSample::kUnknownAccM;
+  s.hdop = g.eph != UINT16_MAX ? g.eph * 1e-2f : 99.99f;
   s.vel_m_s = g.vel * 1e-2f;
   s.cog_deg = g.cog * 1e-2f;
   s.fix_type = g.fix_type;
@@ -382,6 +427,9 @@ void MavlinkBridge::handle_mission_count(const mavlink::mavlink_message_t & msg)
   mavlink::common::msg::MISSION_COUNT c{};
   mavlink::MsgMap map(&msg);
   c.deserialize(map);
+  if (c.mission_type != 0) {
+    return;  // a fence or rally list, not the mission
+  }
   std::lock_guard<std::mutex> lock(mission_mu_);
   mission_count_ = c.count;
   mission_next_ = 0;
@@ -404,6 +452,9 @@ void MavlinkBridge::handle_mission_item(const mavlink::mavlink_message_t & msg)
   mavlink::common::msg::MISSION_ITEM_INT it{};
   mavlink::MsgMap map(&msg);
   it.deserialize(map);
+  if (it.mission_type != 0) {
+    return;
+  }
 
   MissionItem wp;
   wp.seq = it.seq;
@@ -420,6 +471,9 @@ void MavlinkBridge::handle_mission_item(const mavlink::mavlink_message_t & msg)
   wp.z_alt = it.z;
 
   std::lock_guard<std::mutex> lock(mission_mu_);
+  if (it.seq >= mission_count_) {
+    return;  // not from the list we asked for
+  }
   if (it.seq >= mission_items_.size()) {
     mission_items_.resize(it.seq + 1);
   }
@@ -473,6 +527,18 @@ void MavlinkBridge::handle_timesync(const mavlink::mavlink_message_t & msg)
     return;
   }
   const int64_t prev = tsync_offset_ns_.load(std::memory_order_relaxed);
+  // The round trip bounds one measurement's error to 25 ms, so a jump past 100 ms is real: the FCU
+  // rebooted or the host clock was stepped. The filter below would take a minute to follow.
+  if (std::llabs(offset_ns - prev) > 100000000) {
+    tsync_offset_ns_.store(offset_ns, std::memory_order_relaxed);
+    boot_done_ = false;
+    const double jump_s = static_cast<double>(offset_ns - prev) * 1.0e-9;
+    RCLCPP_WARN(logger_, "FCU clock offset reset, jump %.3f s", jump_s);
+    std::lock_guard<std::mutex> lock(reset_mu_);
+    reset_pending_ = true;
+    reset_jump_s_ = jump_s;
+    return;
+  }
   tsync_offset_ns_.store(prev + (offset_ns - prev) / 8, std::memory_order_relaxed);
 }
 
@@ -554,6 +620,7 @@ void MavlinkBridge::request_mission_list()
 
 void MavlinkBridge::send_heartbeat()
 {
+  reopen_fcu_if_closed();
   mavlink::minimal::msg::HEARTBEAT hb{};
   hb.type = static_cast<uint8_t>(mavlink::minimal::MAV_TYPE::ONBOARD_CONTROLLER);
   hb.autopilot = static_cast<uint8_t>(mavlink::minimal::MAV_AUTOPILOT::INVALID);
@@ -645,7 +712,7 @@ void MavlinkBridge::request_mode(uint32_t custom_mode)
 
 void MavlinkBridge::send_gps_rtcm(const uint8_t * data, size_t len)
 {
-  if (data == nullptr || len == 0 || !fcu_) {
+  if (data == nullptr || len == 0) {
     return;
   }
   mavlink::common::msg::GPS_RTCM_DATA msg{};
@@ -700,6 +767,17 @@ void MavlinkBridge::send_play_tune(const std::string & tune)
     std::memcpy(pt.tune2.data(), tune.data() + n1, n2);
   }
   send_to_fcu(pt);
+}
+
+bool MavlinkBridge::take_clock_reset(double & jump_s)
+{
+  std::lock_guard<std::mutex> lock(reset_mu_);
+  if (!reset_pending_) {
+    return false;
+  }
+  reset_pending_ = false;
+  jump_s = reset_jump_s_;
+  return true;
 }
 
 bool MavlinkBridge::take_mission(std::vector<MissionItem> & out)

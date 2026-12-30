@@ -2,7 +2,9 @@
 
 #include <cctype>
 #include <cstdint>
+#include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <pthread.h>
 #include <string>
@@ -34,6 +36,7 @@ public:
   static constexpr int kMaxH = 800;
 
   struct Layout {
+    uint64_t magic;  // set last by the first create()
     pthread_mutex_t mu;
     uint64_t seq{0};
     int64_t timestamp_ns{0};
@@ -112,8 +115,9 @@ public:
     if (stride < width) {
       stride = width;
     }
-    pthread_mutex_lock(&layout_->mu);
-    layout_->seq += 1;
+    if (!lock()) {
+      return false;  // the reader is stopped: lose this frame, not the camera thread
+    }
     layout_->timestamp_ns = timestamp_ns;
     layout_->ros_stamp_ns = ros_stamp_ns;
     layout_->frame_id = frame_id;
@@ -128,17 +132,20 @@ public:
     layout_->nn_depth_hz = nn_depth_hz;
     copy_plane(layout_->left, left, width, height, stride);
     copy_plane(layout_->right, right, width, height, stride);
+    layout_->seq += 1;
     pthread_mutex_unlock(&layout_->mu);
     return true;
   }
 
-  /** Copy the latest frame if seq changed. False if unchanged or empty. */
+  /** Copy the latest frame if seq changed. False if unchanged, empty or locked for 5 ms. */
   bool read_latest(uint64_t last_seq, Copy & out) const
   {
     if (!layout_) {
       return false;
     }
-    pthread_mutex_lock(&layout_->mu);
+    if (!lock()) {
+      return false;
+    }
     if (layout_->seq == 0 || layout_->seq == last_seq ||
       layout_->width < 1 || layout_->height < 1)
     {
@@ -181,6 +188,27 @@ public:
   }
 
 private:
+  static constexpr uint64_t kMagic = 0x3253544552454F50ULL;  // change with Layout
+
+  /** False after 5 ms. When the other process died inside, its half-written frame is dropped. */
+  bool lock() const
+  {
+    timespec t{};
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += 5000000;
+    if (t.tv_nsec >= 1000000000) {
+      t.tv_nsec -= 1000000000;
+      ++t.tv_sec;
+    }
+    const int rc = pthread_mutex_timedlock(&layout_->mu, &t);
+    if (rc == EOWNERDEAD) {
+      pthread_mutex_consistent(&layout_->mu);
+      layout_->width = 0;
+      return true;
+    }
+    return rc == 0;
+  }
+
   static void copy_plane(
     uint8_t * dst, const uint8_t * src, int width, int height, int stride)
   {
@@ -221,13 +249,21 @@ private:
       return false;
     }
     layout_ = static_cast<Layout *>(p);
-    if (create) {
+    // A camera node that restarts takes the segment as it is: the depth node may hold the lock right now.
+    const bool made = __atomic_load_n(&layout_->magic, __ATOMIC_ACQUIRE) == kMagic;
+    if (!create && !made) {
+      close();
+      return false;
+    }
+    if (create && !made) {
       pthread_mutexattr_t attr;
       pthread_mutexattr_init(&attr);
       pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+      pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
       pthread_mutex_init(&layout_->mu, &attr);
       pthread_mutexattr_destroy(&attr);
       layout_->seq = 0;
+      __atomic_store_n(&layout_->magic, kMagic, __ATOMIC_RELEASE);
     }
     return true;
   }

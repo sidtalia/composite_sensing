@@ -104,6 +104,9 @@ void HolonomicLlController::update_auto_cmd_vel(float vx, float vy, float wz)
 void HolonomicLlController::update_auto_cmd_vel(
   float vx, float vy, float wz, const rclcpp::Time & stamp)
 {
+  if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(wz)) {
+    return;  // not stamped, so NaN commands go stale and the platform holds
+  }
   std::lock_guard<std::mutex> lock(mu_);
   auto_init_ = true;
   auto_vx_ = vx;
@@ -248,6 +251,8 @@ LlStatus HolonomicLlController::tick_imu(const ImuSample & imu)
 
   if (cmd.fault) {
     publish_neutral_and_hold();
+    status.hold = true;
+    status.hold_reason = "stale_input";
     status.diagnostics.push_back({"fault", "stale_input"});
     return status;
   }
@@ -259,6 +264,22 @@ LlStatus HolonomicLlController::tick_imu(const ImuSample & imu)
   status.diagnostics.push_back({"fwd", std::to_string(cmd.fwd)});
   status.diagnostics.push_back({"lat", std::to_string(cmd.lat)});
   status.diagnostics.push_back({"yaw", std::to_string(cmd.yaw)});
+  return status;
+}
+
+LlStatus HolonomicLlController::tick_no_imu()
+{
+  LlStatus status;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!channel_init_ || !mode_init_ || switch_pos_ == SwitchPos::Off) {
+      return status;
+    }
+  }
+  publish_neutral_and_hold();
+  status.hold = true;
+  status.hold_reason = "stale_imu";
+  status.diagnostics.push_back({"fault", "stale_imu"});
   return status;
 }
 

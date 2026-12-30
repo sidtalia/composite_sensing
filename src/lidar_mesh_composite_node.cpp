@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <utility>
@@ -11,9 +12,7 @@
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_eigen/tf2_eigen.hpp>
 
-#if defined(HOUND_HAVE_LIVOX_SDK) && HOUND_HAVE_LIVOX_SDK
 #include "composite_sensing/livox_lidar_device.hpp"
-#endif
 
 namespace composite_sensing
 {
@@ -59,14 +58,13 @@ LidarMeshCompositeNode::~LidarMeshCompositeNode()
 void LidarMeshCompositeNode::declare_params()
 {
   lidar_backend_ = declare_parameter<std::string>("lidar_backend", "livox");
-  port_ = declare_parameter<std::string>("port", "/dev/ttyUSB0");
   lidar_ip_ = declare_parameter<std::string>("lidar_ip", "");
   local_ip_ = declare_parameter<std::string>("local_ip", "");
   lidar_port_ = static_cast<uint16_t>(declare_parameter<int>("lidar_port", 0));
   local_port_ = static_cast<uint16_t>(declare_parameter<int>("local_port", 0));
   config_path_ = declare_parameter<std::string>("config_path", "");
   frame_time_ms_ = declare_parameter<int>("frame_time_ms", 100);
-  lidar_frame_ = declare_parameter<std::string>("lidar_frame", "unilidar_lidar");
+  lidar_frame_ = declare_parameter<std::string>("lidar_frame", "livox_frame");
   base_frame_ = declare_parameter<std::string>("base_frame", "base_link");
   parent_frame_ = declare_parameter<std::string>("parent_frame", "base_link");
   t_x_ = declare_parameter<double>("xyz.x", 0.0);
@@ -86,9 +84,8 @@ void LidarMeshCompositeNode::declare_params()
   }
   range_min_ = static_cast<float>(declare_parameter<double>("range_min", 0.4));
   range_max_ = static_cast<float>(declare_parameter<double>("range_max", kLidarRangeMaxM));
-  cloud_scan_num_ = declare_parameter<int>("cloud_scan_num", 18);
   publish_cloud_ = declare_parameter<bool>("publish_cloud", true);
-  cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/unilidar/cloud");
+  cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/livox/cloud");
   imu_frame_ = declare_parameter<std::string>("imu_frame", "livox_imu");
   imu_topic_ = declare_parameter<std::string>("imu_topic", "/livox/imu");
   imu_x_ = declare_parameter<double>("imu_xyz.x", 0.011);
@@ -108,7 +105,6 @@ void LidarMeshCompositeNode::declare_params()
     "environment_temp_topic", "/livox/environment_temp");
   temp_query_period_s_ = declare_parameter<double>("temp_query_period_s", 2.0);
   core_temp_warn_c_ = declare_parameter<double>("core_temp_warn_c", 55.0);
-  cloud_stale_warn_s_ = declare_parameter<double>("cloud_stale_warn_s", 5.0);
   status_log_period_s_ = declare_parameter<double>("status_log_period_s", 60.0);
 
   // FAST-LIO deskews to the scan end. false: the cloud is already deskewed (a recorded /livox/cloud).
@@ -134,32 +130,17 @@ void LidarMeshCompositeNode::declare_params()
 
 void LidarMeshCompositeNode::start_pipeline()
 {
-  if (lidar_backend_ == "unitree") {
-    throw std::runtime_error(
-      "lidar_backend=unitree: FAST-LIO needs the lidar's IMU and UnilidarLidarDevice does not read it");
-  } else if (lidar_backend_ == "livox") {
-#if defined(HOUND_HAVE_LIVOX_SDK) && HOUND_HAVE_LIVOX_SDK
-    auto livox = std::make_unique<LivoxLidarDevice>();
-    if (!config_path_.empty()) {
-      livox->set_config_path(config_path_);
-    }
-    livox->set_frame_time_ms(frame_time_ms_);
-    lidar_ = std::move(livox);
-#else
-    throw std::runtime_error(
-      "lidar_backend=livox but composite_sensing was built without Livox-SDK2");
-#endif
-  } else if (lidar_backend_ == "ouster") {
-    throw std::runtime_error(
-      "lidar_backend=ouster adapter not implemented yet");
-  } else {
-    throw std::runtime_error("Unknown lidar_backend: " + lidar_backend_);
+  if (lidar_backend_ != "livox") {
+    throw std::runtime_error("Unknown lidar_backend: " + lidar_backend_ + " (only livox is supported)");
   }
+  auto livox = std::make_unique<LivoxLidarDevice>();
+  if (!config_path_.empty()) {
+    livox->set_config_path(config_path_);
+  }
+  livox->set_frame_time_ms(frame_time_ms_);
+  lidar_ = std::move(livox);
 
   LidarOpenConfig lcfg;
-  lcfg.backend = lidar_backend_;
-  lcfg.port = port_;
-  lcfg.cloud_scan_num = static_cast<uint16_t>(cloud_scan_num_);
   lcfg.range_min = range_min_;
   lcfg.range_max = range_max_;
   lcfg.frame_id = lidar_frame_;
@@ -218,8 +199,10 @@ void LidarMeshCompositeNode::start_pipeline()
         fast_lio_->correct(T);
         std::lock_guard<std::mutex> lk(slam_mu_);
         slam_poses_ = poses;
+        slam_poses_new_ = true;
       },
-      declare_parameter<std::string>("fast_lio.map_dir", ""));
+      declare_parameter<std::string>("fast_lio.map_dir", ""),
+      declare_parameter<double>("fast_lio.map_radius_m", 100.0));
     slam_ros_ = std::make_unique<LioSlamRos>(*this, *slam_);
   }
 
@@ -243,6 +226,8 @@ void LidarMeshCompositeNode::start_pipeline()
       environment_temp_topic_, 10);
   }
 
+  last_cloud_steady_ = std::chrono::steady_clock::now();
+  health_pub_ = std::make_unique<HealthPublisher>(*this, "lidar", [this] {return health();});
   running_.store(true);
   capture_thread_ = std::thread([this]() { capture_loop(); });
 
@@ -408,10 +393,22 @@ void LidarMeshCompositeNode::publish_temperatures()
   }
 }
 
+std::string LidarMeshCompositeNode::health()
+{
+  std::lock_guard<std::mutex> lk(health_mu_);
+  const double age = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - last_cloud_steady_).count();
+  if (age > 0.5) {  // 5 missed scans
+    char text[64];
+    std::snprintf(text, sizeof(text), "no lidar cloud for %.1f s", age);
+    return text;
+  }
+  return lio_problem_;
+}
+
 void LidarMeshCompositeNode::capture_loop()
 {
   last_status_log_ = std::chrono::steady_clock::now();
-  last_cloud_steady_ = last_status_log_;
   bool saw_first_cloud = false;
 
   while (running_.load(std::memory_order_relaxed)) {
@@ -422,30 +419,13 @@ void LidarMeshCompositeNode::capture_loop()
     if (!lidar_->wait_cloud(cloud, 20)) {  // ms: the IMU queue is drained between waits
       publish_imu();
       publish_temperatures();
-      if (cloud_stale_warn_s_ > 0.0 &&
-          (now_tp - last_cloud_steady_) >=
-            std::chrono::duration<double>(cloud_stale_warn_s_))
-      {
-        if (!cloud_stale_warned_) {
-          RCLCPP_WARN(
-            get_logger(),
-            "no lidar cloud for >%.1f s (topic %s)%s",
-            cloud_stale_warn_s_, cloud_topic_.c_str(),
-            saw_first_cloud ? "" : " — never received first cloud");
-          cloud_stale_warned_ = true;
-        }
-      }
     } else {
-      if (cloud_stale_warned_) {
-        RCLCPP_INFO(get_logger(), "lidar cloud resumed (%zu points)", cloud.points.size());
-        cloud_stale_warned_ = false;
-      } else if (!saw_first_cloud) {
+      if (!saw_first_cloud) {
         RCLCPP_INFO(
           get_logger(), "lidar cloud online: %zu points → %s",
           cloud.points.size(), cloud_topic_.c_str());
       }
       saw_first_cloud = true;
-      last_cloud_steady_ = now_tp;
       last_cloud_points_ = cloud.points.size();
       publish_imu();
       publish_temperatures();
@@ -455,13 +435,20 @@ void LidarMeshCompositeNode::capture_loop()
       cloud.timestamp_ns -= deskew_wire_latency_ns_;
       publish_cloud(cloud, raw_cloud_pub_);
       const auto scans = fast_lio_->push_cloud(cloud);
-      if (scans.empty() && !fast_lio_->initialized()) {
-        RCLCPP_INFO_THROTTLE(
-          get_logger(), *get_clock(), 2000, "fast-lio initializing: no deskewed cloud yet");
-      } else if (scans.empty() && fast_lio_->pending_scans() > 0) {
-        RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000,
-          "fast-lio waiting on imu (%zu scans)", fast_lio_->pending_scans());
+      {
+        char text[160] = "";
+        if (fast_lio_->pending_scans() > 5) {
+          std::snprintf(text, sizeof(text), "no lidar IMU, %zu scans wait for it", fast_lio_->pending_scans());
+        } else if (!fast_lio_->initialized()) {
+          std::snprintf(text, sizeof(text), "FAST-LIO is starting, keep the car still");
+        } else if (fast_lio_->lost()) {
+          std::snprintf(
+            text, sizeof(text), "FAST-LIO lost its position (%.1f s without IMU, %.1f s without scans): "
+            "restart the lidar node", fast_lio_->imu_gap_s(), fast_lio_->scan_gap_s());
+        }
+        std::lock_guard<std::mutex> lk(health_mu_);
+        lio_problem_ = text;
+        last_cloud_steady_ = now_tp;
       }
       emit_lio(scans);
     }
@@ -546,6 +533,10 @@ void LidarMeshCompositeNode::publish_slam_path()
   std::vector<SlamPose> poses;
   {
     std::lock_guard<std::mutex> lk(slam_mu_);
+    if (!slam_poses_new_) {
+      return;
+    }
+    slam_poses_new_ = false;
     poses = slam_poses_;
   }
   if (poses.empty() || !slam_path_pub_) {

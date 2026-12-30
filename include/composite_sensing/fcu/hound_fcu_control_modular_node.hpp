@@ -37,6 +37,7 @@
 #include "composite_sensing/fcu/mavlink_bridge.hpp"
 #include "composite_sensing/fcu/ntrip_runner.hpp"
 #include "composite_sensing/fcu/vesc_runner.hpp"
+#include "composite_sensing/health.hpp"
 
 namespace composite_sensing::fcu
 {
@@ -59,12 +60,13 @@ public:
 private:
   void declare_params();
   void ros_edge_timer();
+  /** What is missing or wrong, for the 2 Hz health message. */
+  std::string health_text();
   void aux_loop();
   void play_tune_cb(const std_msgs::msg::String::SharedPtr msg);
   void ekf_reset_cb(const std_msgs::msg::Empty::SharedPtr msg);
 
   void vision_cb(const nav_msgs::msg::Odometry::SharedPtr msg);
-  void icp_origin_cb(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
 
   nav_msgs::msg::Path mission_to_path(const std::vector<MissionItem> & items) const;
   /** Global-frame NAV_WAYPOINT items as lat/lon/alt in pose.x/y/z, frame wgs84. */
@@ -106,7 +108,6 @@ private:
   uint32_t baro_delay_ms_{50};
   uint32_t mag_delay_ms_{25};
   std::string ext_nav_align_{"gps_compass"};
-  std::string icp_origin_topic_{"/localization/icp_origin"};
   double ext_nav_sticky_gate_nsigma_{5.0};
   std::string vision_odom_topic_;
   std::string ekf_odom_topic_;
@@ -144,6 +145,8 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::MagneticField>::SharedPtr mag_pub_;
   rclcpp::Publisher<sensor_msgs::msg::FluidPressure>::SharedPtr baro_pub_;
   rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr gps_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr fused_gps_pub_;
+  std::unique_ptr<HealthPublisher> health_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr ekf_odom_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr ap_odom_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
@@ -159,7 +162,6 @@ private:
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr control_state_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr rtcm_pub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr vision_sub_;
-  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr icp_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr play_tune_sub_;
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr ekf_reset_sub_;
   rclcpp::TimerBase::SharedPtr edge_timer_;
@@ -171,7 +173,6 @@ private:
 
   /** Stamp gates: only write bus when source timestamp advances. */
   int64_t last_ext_nav_stamp_ns_{-1};
-  int64_t last_icp_stamp_ns_{-1};
 };
 
 }  // namespace composite_sensing::fcu

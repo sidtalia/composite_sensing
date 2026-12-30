@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install / verify host deps for composite_sensing:
 #   - stereo: librealsense2 + cuVSLAM (Isaac or /opt/cuvslam)
-#   - lidar mesh PF: libassimp-dev, libvulkan-dev, glslang-tools, unilidar_sdk
+#   - lidar mesh PF: libassimp-dev, libvulkan-dev, glslang-tools; lidar: Livox-SDK2
 #
 # Usage (inside mushr_jazzy / ROS Jazzy env):
 #   bash /root/colcon_ws/src/composite_sensing/scripts/install_deps.sh
@@ -14,8 +14,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WS_SRC="$(cd "${PKG_ROOT}/.." && pwd)"
-UNITREE_LIB_AARCH64="${WS_SRC}/unilidar_sdk/unitree_lidar_sdk/lib/aarch64/libunitree_lidar_sdk.a"
-UNITREE_LIB_X86="${WS_SRC}/unilidar_sdk/unitree_lidar_sdk/lib/x86_64/libunitree_lidar_sdk.a"
 
 APT_YES="${APT_YES:-1}"
 SKIP_APT="${SKIP_APT:-0}"
@@ -86,19 +84,11 @@ else
   log "librealsense2 OK"
 fi
 
-# --- unilidar static lib (workspace sibling) ---------------------------------
-ARCH="$(uname -m)"
-UNITREE_LIB=""
-if [[ "${ARCH}" == "aarch64" || "${ARCH}" == "arm64" ]]; then
-  UNITREE_LIB="${UNITREE_LIB_AARCH64}"
+# --- Livox-SDK2 static lib (workspace sibling) --------------------------------
+if ls "${WS_SRC}"/Livox-SDK2/build/sdk_core/liblivox* >/dev/null 2>&1; then
+  log "Livox-SDK2 OK"
 else
-  UNITREE_LIB="${UNITREE_LIB_X86}"
-fi
-if [[ -f "${UNITREE_LIB}" ]]; then
-  log "Unitree lidar SDK lib OK: ${UNITREE_LIB}"
-else
-  warn "missing ${UNITREE_LIB}"
-  warn "  clone unilidar_sdk next to composite_sensing (expected under ${WS_SRC}/unilidar_sdk)"
+  warn "Livox-SDK2 is not built next to composite_sensing (${WS_SRC}/Livox-SDK2/build): no lidar node"
 fi
 
 # --- Assimp / Vulkan verify ---------------------------------------------------
@@ -148,5 +138,5 @@ fi
 log "OK — all required deps present"
 log "build:  cd <ws> && source /opt/ros/jazzy/setup.bash && colcon build --packages-select composite_sensing"
 log "stereo: ros2 run composite_sensing stereo_composite_modular_node"
-log "lidar:  ros2 run composite_sensing lidar_mesh_composite_node --ros-args -p map_file:=/path/to/map.dae"
+log "lidar:  ros2 run composite_sensing lidar_mesh_composite_node --ros-args -p lidar_ip:=<ip>"
 exit 0

@@ -2,6 +2,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -11,6 +13,7 @@
 
 #include "composite_sensing/ess_depth_backend.hpp"
 #include "composite_sensing/ffs_depth_backend.hpp"
+#include "composite_sensing/health.hpp"
 #include "composite_sensing/stereo_pair_shm.hpp"
 
 namespace composite_sensing {
@@ -45,14 +48,15 @@ public:
     } else {
       throw std::runtime_error("ess_depth: depth_backend must be ess or ffs");
     }
-    for (const auto & name : names) {
-      Cam cam;
+    cams_ = std::vector<Cam>(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::string & name = names[i];
+      Cam & cam = cams_[i];
       cam.name = name;
       cam.image_pub = create_publisher<sensor_msgs::msg::Image>(
         "/" + name + "/nn_depth/image_rect_raw", sensor_qos());
       cam.info_pub = create_publisher<sensor_msgs::msg::CameraInfo>(
         "/" + name + "/nn_depth/camera_info", sensor_qos());
-      cams_.push_back(std::move(cam));
     }
     RCLCPP_INFO(
       get_logger(),
@@ -60,6 +64,7 @@ public:
       "native depth stays on /<cam>/depth. nn depth on /<cam>/nn_depth.",
       which.c_str(),
       cams_.size(), backend_->max_batch());
+    health_ = std::make_unique<HealthPublisher>(*this, "nn_depth", [this] {return health();});
     running_ = true;
     thread_ = std::thread([this] { loop(); });
   }
@@ -78,14 +83,35 @@ private:
     StereoPairShm shm;
     bool shm_open{false};
     uint64_t last_seq{0};
-    int64_t next_due_ns{0};
-    uint64_t stale{0};
+    RateGate gate;
+    std::atomic<int64_t> last_out_ns{0};  // steady clock
     uint64_t published{0};
     double sum_infer_ms{0};
     double sum_age_ms{0};
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr info_pub;
   };
+
+  static int64_t steady_ns()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  std::string health()
+  {
+    std::string missing;
+    for (const Cam & cam : cams_) {
+      if (steady_ns() - cam.last_out_ns > 1000000000LL) {
+        missing += " " + cam.name;
+      }
+    }
+    if (missing.empty()) {
+      return "";
+    }
+    std::lock_guard<std::mutex> lk(error_mu_);
+    return "no depth for 1 s:" + missing + (error_.empty() ? "" : ", last error: " + error_);
+  }
 
   void loop()
   {
@@ -109,19 +135,10 @@ private:
         }
         const double hz = copy.nn_depth_hz > 0.f ? copy.nn_depth_hz : 30.f;
         const int64_t period = static_cast<int64_t>(1e9 / hz);
-        if (cam.next_due_ns > 0 && copy.ros_stamp_ns + 1000000000LL < cam.next_due_ns) {
-          cam.next_due_ns = 0;
-        }
-        // 2 ms slack so IR jitter does not skip a due frame.
-        if (cam.next_due_ns > 0 && copy.ros_stamp_ns + 2000000LL < cam.next_due_ns) {
-          cam.last_seq = copy.seq;
+        cam.last_seq = copy.seq;
+        if (!cam.gate.due(copy.ros_stamp_ns, period)) {
           continue;
         }
-        if (cam.next_due_ns > 0 && period > 0 && copy.ros_stamp_ns > cam.next_due_ns) {
-          cam.stale += static_cast<uint64_t>((copy.ros_stamp_ns - cam.next_due_ns) / period);
-        }
-        cam.last_seq = copy.seq;
-        cam.next_due_ns = copy.ros_stamp_ns + period;
 
         StereoDepthPair pair;
         pair.camera_id = cam.name;
@@ -155,7 +172,9 @@ private:
             publish(cams_[batch_index[k]], results[k], now_ns);
           }
         } catch (const std::exception & e) {
-          RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "ESS infer: %s", e.what());
+          RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "nn_depth infer: %s", e.what());
+          std::lock_guard<std::mutex> lk(error_mu_);
+          error_ = e.what();
         }
         held_.clear();
       }
@@ -167,12 +186,10 @@ private:
           const double n = static_cast<double>(cam.published);
           RCLCPP_INFO(
             get_logger(),
-            "ESS measured cam=%s out=%.2f Hz infer_mean=%.1f ms age_mean=%.1f ms "
-            "stale_periods=%lu (target 30 Hz is not this number)",
+            "nn_depth measured cam=%s out=%.2f Hz infer_mean=%.1f ms age_mean=%.1f ms",
             cam.name.c_str(), n / dt,
             n > 0 ? cam.sum_infer_ms / n : 0.0,
-            n > 0 ? cam.sum_age_ms / n : 0.0,
-            static_cast<unsigned long>(cam.stale));
+            n > 0 ? cam.sum_age_ms / n : 0.0);
           cam.published = 0;
           cam.sum_infer_ms = 0;
           cam.sum_age_ms = 0;
@@ -207,6 +224,7 @@ private:
     cam.image_pub->publish(img);
     cam.info_pub->publish(info);
     cam.published += 1;
+    cam.last_out_ns = steady_ns();
     cam.sum_infer_ms += result.infer_ms;
     cam.sum_age_ms += static_cast<double>(now_ns - result.ros_stamp_ns) * 1e-6;
   }
@@ -216,6 +234,9 @@ private:
   std::vector<StereoPairShm::Copy> held_;
   std::atomic<bool> running_{false};
   std::thread thread_;
+  std::mutex error_mu_;
+  std::string error_;
+  std::unique_ptr<HealthPublisher> health_;
 };
 
 }  // namespace

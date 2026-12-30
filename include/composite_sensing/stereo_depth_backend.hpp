@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,25 @@ public:
   virtual void infer(
     const std::vector<StereoDepthPair> & pairs,
     std::vector<StereoDepthResult> & out) = 0;
+};
+
+/** Thins a camera's frames to a rate, by their stamps. A quarter period of slack: a frame that comes a
+ *  little early is taken, and the due times stay on their grid, so jitter does not cost whole frames. */
+class RateGate
+{
+public:
+  bool due(int64_t stamp_ns, int64_t period_ns)
+  {
+    if (next_ns_ != 0 && stamp_ns + period_ns / 4 < next_ns_ && next_ns_ - stamp_ns <= 2 * period_ns) {
+      return false;
+    }
+    const bool on_grid = next_ns_ != 0 && std::abs(stamp_ns - next_ns_) <= period_ns;
+    next_ns_ = (on_grid ? next_ns_ : stamp_ns) + period_ns;
+    return true;
+  }
+
+private:
+  int64_t next_ns_{0};
 };
 
 }  // namespace composite_sensing

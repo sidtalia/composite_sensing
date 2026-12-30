@@ -20,6 +20,7 @@
 #include <tf2_ros/static_transform_broadcaster.h>
 
 #include "composite_sensing/fast_lio_odometry.hpp"
+#include "composite_sensing/health.hpp"
 #include "composite_sensing/lio_slam.hpp"
 #include "composite_sensing/lio_slam_ros.hpp"
 #include "composite_sensing/lidar_device.hpp"
@@ -32,6 +33,7 @@ namespace composite_sensing
  * Publishes the deskewed PointCloud2 on cloud_topic (canonical /livox/cloud) once FAST-LIO has a pose, and
  * base_link in a level frame that starts at the robot: smooth on /lidar_inertial/odom, loop-closed on slam_odom.
  * Mesh particle filter lives in mesh_pf_node.
+ * Health component "lidar": the low-level controller holds the car when it is not ok.
  */
 class LidarMeshCompositeNode : public rclcpp::Node
 {
@@ -44,6 +46,7 @@ private:
   void declare_params();
   void start_pipeline();
   void capture_loop();
+  std::string health();
   void publish_static_lidar_tf();
   void publish_imu();
   void publish_cloud(
@@ -54,23 +57,21 @@ private:
   void publish_slam_path();
 
   std::string lidar_backend_{"livox"};
-  std::string port_{"/dev/ttyUSB0"};
   std::string lidar_ip_;
   std::string local_ip_;
   uint16_t lidar_port_{0};
   uint16_t local_port_{0};
   std::string config_path_;
   int frame_time_ms_{100};
-  std::string lidar_frame_{"unilidar_lidar"};
+  std::string lidar_frame_{"livox_frame"};
   std::string base_frame_{"base_link"};
   std::string parent_frame_{"base_link"};
   double t_x_{0}, t_y_{0}, t_z_{0.1};
   double q_x_{0}, q_y_{0}, q_z_{0}, q_w_{1};
   float range_min_{0.4f};
   float range_max_{kLidarRangeMaxM};
-  int cloud_scan_num_{18};
   bool publish_cloud_{true};
-  std::string cloud_topic_{"/unilidar/cloud"};
+  std::string cloud_topic_{"/livox/cloud"};
   std::string imu_frame_{"livox_imu"};
   std::string imu_topic_{"/livox/imu"};
   double imu_x_{0.011}, imu_y_{0.02329}, imu_z_{-0.04412};
@@ -81,7 +82,6 @@ private:
   std::string environment_temp_topic_{"/livox/environment_temp"};
   double temp_query_period_s_{2.0};
   double core_temp_warn_c_{55.0};
-  double cloud_stale_warn_s_{5.0};
   double status_log_period_s_{60.0};
 
   bool deskew_enable_{true};
@@ -113,16 +113,19 @@ private:
   uint64_t clouds_published_{0};
   uint64_t points_published_{0};
   size_t last_cloud_points_{0};
-  std::chrono::steady_clock::time_point last_cloud_steady_{};
   std::chrono::steady_clock::time_point last_status_log_{};
-  bool cloud_stale_warned_{false};
   bool core_temp_high_warned_{false};
   bool lio_announced_{false};
   bool slam_announced_{false};
   std::mutex slam_mu_;
   std::vector<SlamPose> slam_poses_;
+  bool slam_poses_new_{false};
+  std::mutex health_mu_;
+  std::string lio_problem_;  // written by the capture thread at every cloud
+  std::chrono::steady_clock::time_point last_cloud_steady_{};
   std::unique_ptr<LioSlam> slam_;
   std::unique_ptr<LioSlamRos> slam_ros_;
+  std::unique_ptr<HealthPublisher> health_pub_;
 };
 
 }  // namespace composite_sensing

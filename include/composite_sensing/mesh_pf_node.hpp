@@ -21,6 +21,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_msgs/msg/tf_message.hpp>
 
+#include "composite_sensing/health.hpp"
 #include "composite_sensing/mesh_localizer_backend.hpp"
 #include "composite_sensing/mushr_pf_general_backend.hpp"
 #include "composite_sensing/odom_steps.hpp"
@@ -37,6 +38,7 @@ public:
 
 private:
   void declare_params();
+  std::string health() const;
   void cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
   void reset_wait();
   void on_hunting(const std_msgs::msg::Bool::SharedPtr msg);
@@ -103,6 +105,9 @@ private:
   bool saw_hunt_{false};
   bool ready_to_seed_{false};
   bool have_map_odom_pose_{false};
+  std::string start_error_;  // set: the filter is not running, health says why
+  std::chrono::steady_clock::time_point last_cloud_{};
+  std::unique_ptr<HealthPublisher> health_;
   tf2::Transform last_map_odom_pose_{};
 };
 

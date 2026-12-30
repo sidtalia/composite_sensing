@@ -35,7 +35,7 @@ namespace composite_sensing
  *    The sensor update overwrites the weights (range_libc eval_sensor_model), then low-variance resampling every scan.
  *  - init: drivable cells x mushr_init_headings, every k-th cell, as mushr's free-cell init. A cell is a down-cast
  *    hit on any level (every floor) that faces up, has clearance to the surface above, and lies on a traversable
- *    triangle (<map>.traversable, one byte per triangle; no file = every triangle).
+ *    triangle (<map>.traversable, one byte per triangle, written by make_traversable; required).
  *    Optional kidnapped detection (moving mean of the mean weight) + regional global localization.
  */
 class MushrPfGeneralBackend
@@ -120,7 +120,7 @@ private:
   int bins_{0};
   int max_px_{0};
   std::vector<Cell> permissible_;
-  std::vector<uint8_t> traversable_;  // per triangle; empty = all
+  std::vector<uint8_t> traversable_;  // per triangle
   mutable std::mutex mu_;
 
   bool initialized_{false};

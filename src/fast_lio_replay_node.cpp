@@ -118,9 +118,6 @@ public:
     odom_topic_ = declare_parameter<std::string>("odom_topic", "/lidar_inertial/odom");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     child_frame_ = declare_parameter<std::string>("child_frame", "lio_odom");
-    // Published /livox/cloud moves the header to scan end and leaves `time`
-    // as the offset from scan start. "start" means header is already scan start.
-    cloud_stamp_ = declare_parameter<std::string>("cloud_stamp", "end");
     const auto base_xyz = declare_parameter<std::vector<double>>(
       "base_xyz", {0.105645, 0.022548, 0.105696});
     const auto base_rpy = declare_parameter<std::vector<double>>(
@@ -145,6 +142,8 @@ public:
     cfg.lidar_R_wrt_imu = T_imu_lidar.linear();
     // Bags hold /livox/cloud after the lidar node deskewed it. Set true for /livox/cloud_raw.
     cfg.deskew = declare_parameter<bool>("deskew.enable", false);
+    // Where in the scan the header stamp is: a raw cloud's at the start, a deskewed one's at the end.
+    cloud_stamp_ = declare_parameter<std::string>("cloud_stamp", cfg.deskew ? "start" : "end");
     cfg.point_noise_std_m = static_cast<float>(
       declare_parameter<double>("point_noise_std_m", 0.0));
     cfg.point_noise_seed = static_cast<uint32_t>(
@@ -165,8 +164,10 @@ public:
         lio_->correct(T);
         std::lock_guard<std::mutex> lk(slam_mu_);
         slam_poses_ = poses;
+        slam_poses_new_ = true;
       },
-      declare_parameter<std::string>("fast_lio.map_dir", ""));
+      declare_parameter<std::string>("fast_lio.map_dir", ""),
+      declare_parameter<double>("fast_lio.map_radius_m", 100.0));
     slam_ros_ = std::make_unique<composite_sensing::LioSlamRos>(*this, *slam_);
     if (cfg.point_noise_std_m > 0.f) {
       RCLCPP_WARN(
@@ -378,6 +379,10 @@ private:
     std::vector<composite_sensing::SlamPose> poses;
     {
       std::lock_guard<std::mutex> lk(slam_mu_);
+      if (!slam_poses_new_) {
+        return;
+      }
+      slam_poses_new_ = false;
       poses = slam_poses_;
     }
     if (!latched_ || poses.empty() || !path_pub_) {
@@ -425,6 +430,7 @@ private:
   std::unique_ptr<FastLioOdometry> lio_;
   std::mutex slam_mu_;
   std::vector<composite_sensing::SlamPose> slam_poses_;
+  bool slam_poses_new_{false};
   bool slam_announced_{false};
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr slam_odom_pub_;

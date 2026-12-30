@@ -58,6 +58,7 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
   mag_pub_ = create_publisher<sensor_msgs::msg::MagneticField>("~/mag", rclcpp::SensorDataQoS());
   baro_pub_ = create_publisher<sensor_msgs::msg::FluidPressure>("~/baro", rclcpp::SensorDataQoS());
   gps_pub_ = create_publisher<sensor_msgs::msg::NavSatFix>("~/gps/fix", 10);
+  fused_gps_pub_ = create_publisher<sensor_msgs::msg::NavSatFix>("~/gps/fused", 200);
   ekf_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(ekf_odom_topic_, 10);
   ap_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("~/ap/local_odometry", 10);
   mission_pub_ = create_publisher<nav_msgs::msg::Path>("~/mission/path", 1);
@@ -81,11 +82,6 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
   vision_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     vision_odom_topic_, rclcpp::SensorDataQoS(),
     std::bind(&HoundFcuControlModularNode::vision_cb, this, std::placeholders::_1));
-  if (ext_nav_align_ == "lidar_icp") {
-    icp_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
-      icp_origin_topic_, 10,
-      std::bind(&HoundFcuControlModularNode::icp_origin_cb, this, std::placeholders::_1));
-  }
   play_tune_sub_ = create_subscription<std_msgs::msg::String>(
     "~/play_tune", 10,
     std::bind(&HoundFcuControlModularNode::play_tune_cb, this, std::placeholders::_1));
@@ -134,7 +130,6 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
     ekf_cfg.mag_sigma = static_cast<float>(mag_sigma_);
     ekf_cfg.mag_interference_gain = static_cast<float>(mag_interference_gain_);
     ekf_cfg.ext_nav_align = ext_nav_align_;
-    ekf_cfg.icp_origin_topic = icp_origin_topic_;
     ekf_cfg.ext_nav_sticky_gate_nsigma = static_cast<float>(ext_nav_sticky_gate_nsigma_);
     ekf_cfg.ext_nav_origin_lat = ext_nav_origin_lat_;
     ekf_cfg.ext_nav_origin_lon = ext_nav_origin_lon_;
@@ -162,7 +157,8 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
         tf.transform.translation.z = odom.pose.pose.position.z;
         tf.transform.rotation = odom.pose.pose.orientation;
         tf_broadcaster_->sendTransform(tf);
-      });
+      },
+      [this](const sensor_msgs::msg::NavSatFix & fix) {fused_gps_pub_->publish(fix);});
     ekf_reset_sub_ = create_subscription<std_msgs::msg::Empty>(
       ekf_reset_topic_, 1,
       std::bind(&HoundFcuControlModularNode::ekf_reset_cb, this, std::placeholders::_1));
@@ -187,12 +183,7 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
     vesc_cfg.port = vesc_port_;
     vesc_cfg.telemetry_hz = vesc_telemetry_hz_;
     vesc_runner_ = std::make_unique<VescRunner>(get_logger());
-    try {
-      vesc_runner_->start(bus_, vesc_cfg);
-    } catch (const std::exception & e) {
-      RCLCPP_FATAL(get_logger(), "%s", e.what());
-      throw;
-    }
+    vesc_runner_->start(bus_, vesc_cfg);
   }
 
   if (ntrip_enabled_) {
@@ -217,6 +208,8 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
       }
     });
 
+  health_ = std::make_unique<HealthPublisher>(*this, "fcu", [this] {return health_text();});
+
   aux_running_.store(true);
   aux_thread_ = std::thread([this]() {aux_loop();});
 
@@ -236,6 +229,9 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
 
 HoundFcuControlModularNode::~HoundFcuControlModularNode()
 {
+  if (ll_runner_) {
+    ll_runner_->stop();  // first: the threads below can take seconds to join
+  }
   aux_running_.store(false);
   if (aux_thread_.joinable()) {
     aux_thread_.join();
@@ -245,9 +241,6 @@ HoundFcuControlModularNode::~HoundFcuControlModularNode()
   }
   if (vesc_runner_) {
     vesc_runner_->stop();
-  }
-  if (ll_runner_) {
-    ll_runner_->stop();
   }
   {
     std::lock_guard<std::mutex> lock(ekf_lifecycle_mutex_);
@@ -259,6 +252,27 @@ HoundFcuControlModularNode::~HoundFcuControlModularNode()
   if (bridge_) {
     bridge_->stop();
   }
+}
+
+std::string HoundFcuControlModularNode::health_text()
+{
+  if (!bridge_->fcu_seen()) {
+    return "no message from the FCU on " + fcu_url_;
+  }
+  std::string text;
+  const auto add = [&text](const std::string & s) {
+      if (!s.empty()) {
+        text += (text.empty() ? "" : "; ") + s;
+      }
+    };
+  EkfNavSample nav;
+  if (enable_ekf_ && !bus_.ekf_nav.copy_latest(nav)) {
+    add("EKF not initialized");
+  }
+  if (ll_controller_) {
+    add(ll_controller_->health());
+  }
+  return text;
 }
 
 void HoundFcuControlModularNode::declare_params()
@@ -333,8 +347,6 @@ void HoundFcuControlModularNode::declare_params()
   }
   ext_nav_sticky_gate_nsigma_ = declare_parameter<double>(
     "ext_nav_sticky_gate_nsigma", 5.0);
-  icp_origin_topic_ = declare_parameter<std::string>(
-    "icp_origin_topic", "/localization/icp_origin");
   vision_odom_topic_ = declare_parameter<std::string>(
     "vision_odom_topic", "/visual_slam/tracking/odometry");
   ekf_odom_topic_ = declare_parameter<std::string>("ekf_odom_topic", "ekf/odometry");
@@ -404,32 +416,6 @@ void HoundFcuControlModularNode::vision_cb(const nav_msgs::msg::Odometry::Shared
   s.quat_wxyz[3] = static_cast<float>(msg->pose.pose.orientation.z);
   bus_.ext_nav.write(s);
   bridge_->send_vision(s);
-}
-
-void HoundFcuControlModularNode::icp_origin_cb(
-  const geometry_msgs::msg::PoseStamped::SharedPtr msg)
-{
-  const int64_t stamp_ns = static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
-    static_cast<int64_t>(msg->header.stamp.nanosec);
-  if (stamp_ns == last_icp_stamp_ns_) {
-    return;
-  }
-  last_icp_stamp_ns_ = stamp_ns;
-
-  IcpOriginSample s;
-  s.stamp = msg->header.stamp;
-  s.pos_enu[0] = static_cast<float>(msg->pose.position.x);
-  s.pos_enu[1] = static_cast<float>(msg->pose.position.y);
-  s.pos_enu[2] = static_cast<float>(msg->pose.position.z);
-  s.quat_wxyz[0] = static_cast<float>(msg->pose.orientation.w);
-  s.quat_wxyz[1] = static_cast<float>(msg->pose.orientation.x);
-  s.quat_wxyz[2] = static_cast<float>(msg->pose.orientation.y);
-  s.quat_wxyz[3] = static_cast<float>(msg->pose.orientation.z);
-  s.valid = true;
-  bus_.icp_origin.write(s);
-  RCLCPP_INFO_THROTTLE(
-    get_logger(), *get_clock(), 5000,
-    "ICP origin sample (map ENU) received on %s", icp_origin_topic_.c_str());
 }
 
 void HoundFcuControlModularNode::play_tune_cb(const std_msgs::msg::String::SharedPtr msg)
@@ -549,6 +535,18 @@ void HoundFcuControlModularNode::aux_loop()
       const double mm = static_cast<double>(gps.eph_m) * 1000.0;
       h_acc.data = static_cast<uint32_t>(std::max(0.0, std::min(mm, 4.0e9)));
       gps_h_acc_pub_->publish(h_acc);
+    }
+
+    double jump_s = 0.0;
+    if (bridge_ && bridge_->take_clock_reset(jump_s)) {
+      diagnostic_msgs::msg::DiagnosticArray dia;
+      dia.header.stamp = now();
+      dia.status.resize(1);
+      dia.status[0].name = "fcu_clock";
+      dia.status[0].level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
+      dia.status[0].message =
+        "FCU clock offset reset, jump " + std::to_string(jump_s) + " s (FCU reboot or host clock step)";
+      diag_pub_->publish(dia);
     }
 
     std::vector<MissionItem> items;

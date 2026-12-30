@@ -73,8 +73,15 @@ public:
   /** If a full mission download finished, copies items and clears dirty. */
   bool take_mission(std::vector<MissionItem> & out);
 
+  /** True once per reset of the FCU clock offset (FCU reboot, host clock step), with the jump. */
+  bool take_clock_reset(double & jump_s);
+
 private:
+  mavconn::MAVConnInterface::Ptr open_fcu();
   void open_links();
+  /** The FCU link, or null. Safe while reopen_fcu_if_closed() swaps it. */
+  mavconn::MAVConnInterface::Ptr fcu_link();
+  void reopen_fcu_if_closed();
   void on_fcu_message(const mavlink::mavlink_message_t * msg, mavconn::Framing framing);
   void on_gcs_message(const mavlink::mavlink_message_t * msg, mavconn::Framing framing);
   void send_to_fcu(const mavlink::Message & msg);
@@ -109,6 +116,7 @@ private:
   std::atomic<bool> fcu_seen_{false};
   std::atomic<bool> boot_done_{false};
 
+  std::mutex fcu_mu_;
   mavconn::MAVConnInterface::Ptr fcu_;
   mavconn::MAVConnInterface::Ptr gcs_;
 
@@ -132,10 +140,14 @@ private:
   uint8_t rtcm_seq_{0};
   /** Last GPS_RAW_INT.time_usec written to the bus (freshness gate). */
   uint64_t last_gps_time_usec_{0};
+  uint8_t last_gps_fix_type_{0};
 
   /** host_ns - fcu_boot_ns from MAVLink TIMESYNC (ArduPilot tc1 is boot ns). */
   std::atomic<int64_t> tsync_offset_ns_{0};
   std::atomic<bool> tsync_valid_{false};
+  std::mutex reset_mu_;
+  bool reset_pending_{false};
+  double reset_jump_s_{0.0};
 };
 
 }  // namespace composite_sensing::fcu

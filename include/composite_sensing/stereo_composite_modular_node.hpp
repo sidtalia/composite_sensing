@@ -19,6 +19,7 @@
 #include <tf2_ros/transform_broadcaster.h>
 
 #include "composite_sensing/camera_device.hpp"
+#include "composite_sensing/health.hpp"
 #include "composite_sensing/stereo_pair_shm.hpp"
 #include "composite_sensing/color_sync_shm.hpp"
 #include "composite_sensing/color_undistort.hpp"
@@ -64,6 +65,7 @@ private:
   };
 
   void declare_params();
+  std::string health() const;
   void start_pipeline();
   void publish_static_tfs();
   void capture_loop();
@@ -177,6 +179,11 @@ private:
   std::unique_ptr<VslamBackend> vslam_;
 
   LatestSlot slot_;
+  // Steady clock, ns, of the last one of each; the start counts as one.
+  std::atomic<int64_t> last_ir_ns_{0};
+  std::atomic<int64_t> last_color_ns_{0};
+  std::atomic<int64_t> last_pose_ns_{0};
+  std::unique_ptr<HealthPublisher> health_;
   std::atomic<bool> running_{false};
   std::thread capture_thread_;
   std::thread odom_thread_;

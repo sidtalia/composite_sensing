@@ -41,6 +41,32 @@ cuvslam::Pose pose_optical_to_cuvslam(const PoseOptical & p)
 
 }  // namespace
 
+namespace
+{
+int64_t steady_ns()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+std::string StereoCompositeModularNode::health() const
+{
+  std::string out;
+  const auto check = [&out](bool on, int64_t last_ns, const char * what) {
+      const double age = static_cast<double>(steady_ns() - last_ns) * 1e-9;
+      if (on && age > 1.0) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s%s for %.1f s", out.empty() ? "" : ", ", what, age);
+        out += text;
+      }
+    };
+  check(infra_fps_ > 0, last_ir_ns_, "no infrared images");
+  check(enable_color_, last_color_ns_, "no color images");
+  check(enable_vslam_ && infra_fps_ > 0, last_pose_ns_, "cuVSLAM has no pose");
+  return out;
+}
+
 StereoCompositeModularNode::StereoCompositeModularNode(
   const rclcpp::NodeOptions & options)
 : Node("stereo_composite_node", options)
@@ -111,6 +137,8 @@ StereoCompositeModularNode::StereoCompositeModularNode(
   start_pipeline();
   publish_static_tfs();
 
+  last_ir_ns_ = last_color_ns_ = last_pose_ns_ = steady_ns();
+  health_ = std::make_unique<HealthPublisher>(*this, camera_name_, [this] {return health();});
   running_ = true;
   capture_thread_ = std::thread([this] { capture_loop(); });
   odom_thread_ = std::thread([this] { odom_worker(); });
@@ -571,6 +599,7 @@ void StereoCompositeModularNode::capture_loop()
         img.data.resize(nbytes);
         std::memcpy(img.data.data(), color_f.pixels, nbytes);
         publish_color_slot(std::move(img), stamp);
+        last_color_ns_ = steady_ns();
         if (color_is_master && color_sync_shm_.ok()) {
           color_sync_shm_.write_stamp_ns(static_cast<uint64_t>(t_ns));
         }
@@ -582,6 +611,7 @@ void StereoCompositeModularNode::capture_loop()
       continue;
     }
     ir_in_n_.fetch_add(1, std::memory_order_relaxed);
+    last_ir_ns_ = steady_ns();
     if (enable_depth_) {
       // Depth rides the stereo module frameset (native) or aligns from it.
       depth_in_n_.fetch_add(1, std::memory_order_relaxed);
@@ -729,6 +759,9 @@ void StereoCompositeModularNode::capture_loop()
       continue;
     }
 
+    if (vslam_pose.has_value()) {
+      last_pose_ns_ = steady_ns();
+    }
     std::optional<PoseOptical> pose_opt;
     if (odom_source_ == "gt") {
       if (have_gt) {

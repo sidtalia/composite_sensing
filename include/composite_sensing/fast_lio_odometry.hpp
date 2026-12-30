@@ -111,11 +111,19 @@ public:
   FastLioOdometry(const FastLioOdometry &) = delete;
   FastLioOdometry & operator=(const FastLioOdometry &) = delete;
 
+  /// While one input is missing the other is queued, 2 s of scans and 10 s of IMU; the oldest go first.
   std::vector<FastLioScan> push_imu(const std::vector<LidarImuSample> & samples);
   std::vector<FastLioScan> push_cloud(const LidarFrame & raw);
 
   bool initialized() const;
   size_t pending_scans() const;
+  /// Longest time without IMU, or without scans, that it had to bridge while running. Past kMaxImuGapS or
+  /// kMaxScanGapS the pose is lost: from then on every odom is invalid, until a restart.
+  double imu_gap_s() const;
+  double scan_gap_s() const;
+  bool lost() const;
+  static constexpr double kMaxImuGapS = 1.0;
+  static constexpr double kMaxScanGapS = 5.0;
 
   /// Move map keyframes 0..n-1 to these IMU poses; newer keyframes and the current state follow
   /// keyframe n-1. Also moves the map window along with the robot, so call it at every keyframe.

@@ -28,6 +28,7 @@ constexpr uint16_t kDefaultPort = 2101;
 constexpr size_t kMaxAcc = 8192;
 constexpr int kConnectTimeoutMs = 5000;
 constexpr int kPollMs = 500;
+constexpr std::chrono::seconds kIdleTimeout{30};  // casters send every second; a dead TCP peer is silent
 
 uint32_t crc24q(const uint8_t * data, size_t len)
 {
@@ -286,7 +287,7 @@ bool NtripRunner::run_session()
   req << "GET /" << mount << " HTTP/1.0\r\n"
       << "Host: " << host_ << ":" << port_ << "\r\n"
       << "Ntrip-Version: Ntrip/2.0\r\n"
-      << "User-Agent: NTRIP hound_core\r\n";
+      << "User-Agent: NTRIP composite_sensing\r\n";
   if (!cfg_.user.empty()) {
     req << "Authorization: Basic " << b64(cfg_.user + ":" + cfg_.password) << "\r\n";
   }
@@ -298,8 +299,10 @@ bool NtripRunner::run_session()
     return false;
   }
 
+  auto last_rx = std::chrono::steady_clock::now();
+  auto idle = [&] {return std::chrono::steady_clock::now() - last_rx > kIdleTimeout;};
   auto recv_byte = [&](char & out) -> bool {
-      while (running_.load(std::memory_order_relaxed)) {
+      while (running_.load(std::memory_order_relaxed) && !idle()) {
         pollfd pfd{fd, POLLIN, 0};
         const int pr = ::poll(&pfd, 1, kPollMs);
         if (pr == 0) {
@@ -339,7 +342,7 @@ bool NtripRunner::run_session()
     close_fd();
     return false;
   }
-  const bool icy = line.compare(0, 11, "ICY 200 OK") == 0;
+  const bool icy = line.compare(0, 10, "ICY 200 OK") == 0;
   const bool http_ok = line.find(" 200 ") != std::string::npos;
   if (!icy && !http_ok) {
     RCLCPP_WARN(logger_, "NTRIP caster rejected: %s", line.c_str());
@@ -367,6 +370,7 @@ bool NtripRunner::run_session()
   }
   RCLCPP_INFO(logger_, "NTRIP connected %s:%s /%s", host_.c_str(), port_.c_str(), mount.c_str());
 
+  last_rx = std::chrono::steady_clock::now();
   last_gga_ = std::chrono::steady_clock::time_point{};
   if (cfg_.gga != "none") {
     send_gga(fd);
@@ -388,6 +392,10 @@ bool NtripRunner::run_session()
     pollfd pfd{fd, POLLIN, 0};
     const int pr = ::poll(&pfd, 1, kPollMs);
     if (pr == 0) {
+      if (idle()) {
+        RCLCPP_WARN(logger_, "NTRIP: no data for 30 s, reconnecting");
+        break;
+      }
       continue;
     }
     if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -397,6 +405,7 @@ bool NtripRunner::run_session()
     if (n <= 0) {
       break;
     }
+    last_rx = std::chrono::steady_clock::now();
     feed_bytes(buf, static_cast<size_t>(n));
   }
 
@@ -446,9 +455,7 @@ std::string NtripRunner::build_gga() const
       alt = gps.alt_m;
       qual = nmea_quality(gps.fix_type);
       sats = gps.satellites_visible;
-      if (gps.eph_m > 0.0f) {
-        hdop = std::max(0.5, static_cast<double>(gps.eph_m));
-      }
+      hdop = std::max(0.5, static_cast<double>(gps.hdop));
     }
   }
 

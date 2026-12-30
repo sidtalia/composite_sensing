@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
 
@@ -19,6 +20,8 @@ class LlRunner
 public:
   using DiagCallback = std::function<void (const diagnostic_msgs::msg::DiagnosticArray &)>;
 
+  static constexpr std::chrono::milliseconds kImuTimeout{100};
+
   explicit LlRunner(rclcpp::Logger logger);
   ~LlRunner();
 
@@ -36,6 +39,7 @@ private:
   rclcpp::Logger logger_;
   LowLevelController * controller_{nullptr};
   DiagCallback diag_cb_;
+  bool was_held_{false};
   ImuPacedWorker worker_;
 };
 

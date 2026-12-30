@@ -46,7 +46,7 @@ struct GpsFix
   double lat_deg{0.0};
   double lon_deg{0.0};
   double alt_m{0.0};
-  double hdop{99.0};
+  double acc_m{99.0};  // horizontal, 1 sigma
   bool fix_3d{false};
 };
 
@@ -64,10 +64,12 @@ struct GeoFit
 
 struct LioSlamStatus
 {
-  /// "no map": runs as usual. "searching": a saved map is loaded, position in it unknown. "located".
+  /// "no map": runs as usual. "waiting for GPS", "no map here": none loaded. "searching": saved keyframes
+  /// are loaded, position in them unknown. "located".
   std::string locate{"no map"};
   std::string map_file;
-  int map_keyframes{0};
+  int map_keyframes{0};         // in the file
+  int loaded_keyframes{0};      // on the GPU now, this session's included
   int matched_keyframe{-1};     // the match that located it, with its fit
   double inlier_ratio{0.0};
   double inlier_rms{0.0};
@@ -76,6 +78,7 @@ struct LioSlamStatus
   /// "off", "saved ...", "not saved: <reason>", or "kept the save of ...: <reason>".
   std::string save{"off"};
   GeoFit geo;
+  std::string error;            // GPU, disk or graph trouble, empty = none
 };
 
 /**
@@ -84,30 +87,31 @@ struct LioSlamStatus
  * revisit verifies; hand them to FastLioOdometry::correct() to move its map.
  *
  * Candidates: old keyframes within 1 m + 3 sigma of the new one by the graph's
- * estimate (sigma from iSAM2's position marginals), nearest first. Scan Context
- * is the fallback for drift past that radius. Verification: GPU VGICP
+ * estimate (sigma from iSAM2's position marginals), nearest first. Verification: GPU VGICP
  * (fast_gicp) of the scan against keyframes i-5..i+5 at 0.5 m, gated on inlier
  * ratio, inlier RMS and correction size. Loop factors carry a Cauchy kernel.
  *
- * With a map_dir, sessions carry over. At start the newest saved map is loaded, if there is one, and
- * each keyframe is searched in it with a looser Scan Context rule until two matches agree. The saved
- * map then joins the graph as one rigid body, and its keyframes are ordinary loop candidates. The
- * session is saved only while its path fits good GPS fixes in position and heading.
+ * Only keyframes within map_radius_m of the robot are in memory. The points of all of them are in one
+ * file, map_dir/map.points, written as they are made; far ones are read back when the robot returns.
+ *
+ * With a map_dir, sessions carry over. map.index lists the saved keyframes with their poses. At start,
+ * those near the GPS position are loaded, and each new keyframe is searched in them by Scan Context until
+ * two matches agree. That saved map then joins the graph as one rigid body, and its keyframes are ordinary
+ * loop candidates. This session enters the index only while its path fits good GPS fixes in position and
+ * heading; otherwise its points are cut from the file at the next start.
  *
  * T_imu_lidar is the lidar pose in the IMU frame (FAST-LIO extrinsic).
  * The callback runs on the slam thread.
- *
- * shortcut: candidates are a linear scan of keyframes; a k-d tree over
- * positions is the upgrade when keyframes reach thousands.
  */
 class LioSlam
 {
 public:
   using Callback = std::function<void(const std::vector<SlamPose> &)>;
 
-  /// Empty map_dir: neither load nor save maps.
+  /// Empty map_dir: neither load nor save maps. Keyframes farther than map_radius_m live on disk.
   LioSlam(
-    const Eigen::Isometry3d & T_imu_lidar, Callback cb, const std::string & map_dir = "");
+    const Eigen::Isometry3d & T_imu_lidar, Callback cb, const std::string & map_dir = "",
+    double map_radius_m = 100.0);
   ~LioSlam();
 
   LioSlam(const LioSlam &) = delete;

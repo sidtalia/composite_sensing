@@ -5,59 +5,29 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <stdexcept>
 #include <utility>
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 #include <dlfcn.h>
-#include <NvInfer.h>
 #include <NvInferPlugin.h>
 #include <opencv2/imgproc.hpp>
 
 #include "composite_sensing/disparity_to_depth.hpp"
+#include "trt_stereo.hpp"
 
 namespace composite_sensing {
-namespace {
-
-class TrtLogger : public nvinfer1::ILogger
-{
-public:
-  void log(Severity severity, const char * msg) noexcept override
-  {
-    if (severity <= Severity::kWARNING) {
-      std::fprintf(stderr, "ess-trt: %s\n", msg);
-    }
-  }
-};
-
-void cuda_check(cudaError_t e, const char * what)
-{
-  if (e != cudaSuccess) {
-    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-  }
-}
-
-int elem_size(nvinfer1::DataType t)
-{
-  if (t == nvinfer1::DataType::kHALF) {
-    return 2;
-  }
-  if (t == nvinfer1::DataType::kFLOAT) {
-    return 4;
-  }
-  throw std::runtime_error("ESS tensor dtype is not fp16 or fp32");
-}
-
-}  // namespace
-
 struct EssDepthBackend::Impl {
-  TrtLogger logger;
-  void * plugin{nullptr};
-  nvinfer1::IRuntime * runtime{nullptr};
-  nvinfer1::ICudaEngine * engine{nullptr};
-  nvinfer1::IExecutionContext * context{nullptr};
+  struct Plugin
+  {
+    void * lib{nullptr};
+    ~Plugin()
+    {
+      if (lib) {
+        dlclose(lib);
+      }
+    }
+  } plugin;  // before trt: the engine uses it until it is gone
+  TrtEngine trt;
   cudaStream_t stream{};
   int batch{1};
   int in_h{0};
@@ -86,12 +56,6 @@ struct EssDepthBackend::Impl {
     cudaFree(d_right);
     cudaFree(d_disp);
     cudaFree(d_conf);
-    delete context;
-    delete engine;
-    delete runtime;
-    if (plugin) {
-      dlclose(plugin);
-    }
   }
 };
 
@@ -106,39 +70,18 @@ EssDepthBackend::EssDepthBackend(
     throw std::runtime_error(
       "ESS requires ess_plugin and ess_engine paths (no silent fallback)");
   }
-  impl_->plugin = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-  if (!impl_->plugin) {
+  impl_->plugin.lib = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+  if (!impl_->plugin.lib) {
     throw std::runtime_error(
       std::string("dlopen ESS plugin failed: ") + dlerror());
   }
-  initLibNvInferPlugins(&impl_->logger, "");
+  initLibNvInferPlugins(&impl_->trt.logger, "");
 
-  std::ifstream in(engine_path, std::ios::binary);
-  if (!in) {
-    throw std::runtime_error(
-      "ESS engine not found at " + engine_path +
-      ". Build it with: trtexec --onnx=<ess.onnx> --saveEngine=" + engine_path +
-      " --fp16 --staticPlugins=" + plugin_path);
-  }
-  std::vector<char> blob((std::istreambuf_iterator<char>(in)), {});
-  impl_->runtime = nvinfer1::createInferRuntime(impl_->logger);
-  if (!impl_->runtime) {
-    throw std::runtime_error("createInferRuntime failed");
-  }
-  impl_->engine = impl_->runtime->deserializeCudaEngine(blob.data(), blob.size());
-  if (!impl_->engine) {
-    throw std::runtime_error(
-      "deserializeCudaEngine failed (plugin/TRT version must match the engine)");
-  }
-  impl_->context = impl_->engine->createExecutionContext();
-  if (!impl_->context) {
-    throw std::runtime_error("createExecutionContext failed");
-  }
+  impl_->trt.load(engine_path);
 
-  const nvinfer1::Dims in_dims = impl_->engine->getTensorShape("input_left");
-  const nvinfer1::Dims right_dims = impl_->engine->getTensorShape("input_right");
-  const nvinfer1::Dims disp_dims = impl_->engine->getTensorShape("output_left");
-  const nvinfer1::Dims conf_dims = impl_->engine->getTensorShape("output_conf");
+  const nvinfer1::Dims in_dims = impl_->trt.engine->getTensorShape("input_left");
+  const nvinfer1::Dims right_dims = impl_->trt.engine->getTensorShape("input_right");
+  const nvinfer1::Dims disp_dims = impl_->trt.engine->getTensorShape("output_left");
   if (in_dims.nbDims != 4 || right_dims.nbDims != 4 || disp_dims.nbDims < 2) {
     throw std::runtime_error("unexpected ESS tensor rank");
   }
@@ -157,11 +100,10 @@ EssDepthBackend::EssDepthBackend(
   if (disp_n != impl_->in_h * impl_->in_w) {
     throw std::runtime_error("ESS disparity size does not match input HxW");
   }
-  (void)conf_dims;
 
-  impl_->in_type = impl_->engine->getTensorDataType("input_left");
-  impl_->disp_type = impl_->engine->getTensorDataType("output_left");
-  impl_->conf_type = impl_->engine->getTensorDataType("output_conf");
+  impl_->in_type = impl_->trt.engine->getTensorDataType("input_left");
+  impl_->disp_type = impl_->trt.engine->getTensorDataType("output_left");
+  impl_->conf_type = impl_->trt.engine->getTensorDataType("output_conf");
   const int pixels = impl_->in_h * impl_->in_w;
   const int slots = impl_->batch * 3 * pixels;
   const size_t in_bytes = static_cast<size_t>(slots) * elem_size(impl_->in_type);
@@ -178,10 +120,10 @@ EssDepthBackend::EssDepthBackend(
   impl_->host_half.resize(static_cast<size_t>(slots));
   impl_->host_disp.resize(static_cast<size_t>(impl_->batch * pixels));
   impl_->host_conf.resize(static_cast<size_t>(impl_->batch * pixels));
-  if (!impl_->context->setTensorAddress("input_left", impl_->d_left) ||
-    !impl_->context->setTensorAddress("input_right", impl_->d_right) ||
-    !impl_->context->setTensorAddress("output_left", impl_->d_disp) ||
-    !impl_->context->setTensorAddress("output_conf", impl_->d_conf))
+  if (!impl_->trt.context->setTensorAddress("input_left", impl_->d_left) ||
+    !impl_->trt.context->setTensorAddress("input_right", impl_->d_right) ||
+    !impl_->trt.context->setTensorAddress("output_left", impl_->d_disp) ||
+    !impl_->trt.context->setTensorAddress("output_conf", impl_->d_conf))
   {
     throw std::runtime_error("setTensorAddress failed");
   }
@@ -236,59 +178,21 @@ void EssDepthBackend::infer(
       }
     };
     fill(false, impl_->host_nchw.data());
-    auto upload = [&](float * host, void * device) {
-      const size_t nfloat = static_cast<size_t>(B) * 3 * pixels;
-      if (impl_->in_type == nvinfer1::DataType::kHALF) {
-        for (size_t i = 0; i < nfloat; ++i) {
-          impl_->host_half[i] = __half_as_ushort(__float2half(host[i]));
-        }
-        cuda_check(
-          cudaMemcpyAsync(
-            device, impl_->host_half.data(), nfloat * sizeof(uint16_t),
-            cudaMemcpyHostToDevice, impl_->stream),
-          "H2D half");
-      } else {
-        cuda_check(
-          cudaMemcpyAsync(
-            device, host, nfloat * sizeof(float),
-            cudaMemcpyHostToDevice, impl_->stream),
-          "H2D float");
-      }
-    };
-    upload(impl_->host_nchw.data(), impl_->d_left);
-    cuda_check(cudaStreamSynchronize(impl_->stream), "sync left");
+    const size_t n_in = static_cast<size_t>(B) * 3 * pixels;
+    to_device(
+      impl_->host_nchw.data(), impl_->d_left, n_in, impl_->in_type, impl_->host_half, impl_->stream);
     fill(true, impl_->host_nchw.data());
-    upload(impl_->host_nchw.data(), impl_->d_right);
-    cuda_check(cudaStreamSynchronize(impl_->stream), "sync right");
-    if (!impl_->context->enqueueV3(impl_->stream)) {
+    to_device(
+      impl_->host_nchw.data(), impl_->d_right, n_in, impl_->in_type, impl_->host_half, impl_->stream);
+    if (!impl_->trt.context->enqueueV3(impl_->stream)) {
       throw std::runtime_error("ESS enqueueV3 failed");
     }
 
-    const int out_n = B * pixels;
-    auto download = [&](void * device, nvinfer1::DataType type, std::vector<float> & host) {
-      if (type == nvinfer1::DataType::kHALF) {
-        cuda_check(
-          cudaMemcpyAsync(
-            impl_->host_half.data(), device,
-            static_cast<size_t>(out_n) * sizeof(uint16_t),
-            cudaMemcpyDeviceToHost, impl_->stream),
-          "D2H half");
-        cuda_check(cudaStreamSynchronize(impl_->stream), "sync");
-        for (int i = 0; i < out_n; ++i) {
-          host[static_cast<size_t>(i)] =
-            __half2float(__ushort_as_half(impl_->host_half[static_cast<size_t>(i)]));
-        }
-      } else {
-        cuda_check(
-          cudaMemcpyAsync(
-            host.data(), device, static_cast<size_t>(out_n) * sizeof(float),
-            cudaMemcpyDeviceToHost, impl_->stream),
-          "D2H float");
-        cuda_check(cudaStreamSynchronize(impl_->stream), "sync");
-      }
-    };
-    download(impl_->d_disp, impl_->disp_type, impl_->host_disp);
-    download(impl_->d_conf, impl_->conf_type, impl_->host_conf);
+    const size_t n_out = static_cast<size_t>(B) * pixels;
+    to_host(
+      impl_->d_disp, impl_->host_disp.data(), n_out, impl_->disp_type, impl_->host_half, impl_->stream);
+    to_host(
+      impl_->d_conf, impl_->host_conf.data(), n_out, impl_->conf_type, impl_->host_half, impl_->stream);
 
     const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
@@ -308,15 +212,18 @@ void EssDepthBackend::infer(
       result.cx = pair.cx * sx;
       result.cy = pair.cy * sy;
       result.depth_m.resize(static_cast<size_t>(pixels));
-      const float * disp_s = impl_->host_disp.data() + static_cast<size_t>(s) * pixels;
+      float * disp_s = impl_->host_disp.data() + static_cast<size_t>(s) * pixels;
       const float * conf_s = impl_->host_conf.data() + static_cast<size_t>(s) * pixels;
       for (int i = 0; i < pixels; ++i) {
-        float disp = disp_s[i];
-        if (!std::isfinite(conf_s[i]) || conf_s[i] < impl_->conf_threshold) {
-          disp = 0.f;
+        if (!(conf_s[i] >= impl_->conf_threshold)) {
+          disp_s[i] = 0.f;
         }
-        result.depth_m[static_cast<size_t>(i)] = disparity_to_depth_m(
-          disp, result.fx, pair.baseline_m, impl_->max_disparity_px);
+      }
+      for (int y = 0; y < impl_->in_h; ++y) {
+        const size_t row = static_cast<size_t>(y) * impl_->in_w;
+        row_to_depth(
+          disp_s + row, impl_->in_w, result.fx, pair.baseline_m, impl_->max_disparity_px,
+          result.depth_m.data() + row);
       }
       result.infer_ms = ms / n;
       out.push_back(std::move(result));

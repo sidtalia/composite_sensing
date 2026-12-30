@@ -29,22 +29,6 @@ void VescRunner::start(FcuBus & bus, const Config & config)
     throw std::runtime_error("vesc telemetry_hz must be > 0");
   }
 
-  vesc_ = std::make_unique<vesc_driver::VescInterface>(
-    std::string(),
-    boost::bind(&VescRunner::on_packet, this, boost::placeholders::_1),
-    boost::bind(&VescRunner::on_error, this, boost::placeholders::_1));
-
-  try {
-    vesc_->connect(cfg_.port);
-  } catch (const vesc_driver::SerialException & e) {
-    vesc_.reset();
-    bus_ = nullptr;
-    throw std::runtime_error(std::string("VESC connect failed: ") + e.what());
-  }
-
-  mode_ = kInitializing;
-  fw_major_ = -1;
-  fw_minor_ = -1;
   running_.store(true);
   thread_ = std::thread([this]() {loop();});
   RCLCPP_INFO(
@@ -58,18 +42,13 @@ void VescRunner::stop()
   if (thread_.joinable()) {
     thread_.join();
   }
-  if (vesc_) {
-    if (vesc_->isConnected()) {
-      vesc_->disconnect();
-    }
-    vesc_.reset();
-  }
+  vesc_.reset();  // disconnects
   bus_ = nullptr;
 }
 
 void VescRunner::on_error(const std::string & error)
 {
-  RCLCPP_ERROR(logger_, "VESC: %s", error.c_str());
+  RCLCPP_ERROR_THROTTLE(logger_, clock_, 2000, "VESC: %s", error.c_str());
 }
 
 void VescRunner::on_packet(const vesc_driver::VescPacketConstPtr & packet)
@@ -110,24 +89,46 @@ void VescRunner::on_packet(const vesc_driver::VescPacketConstPtr & packet)
   }
 }
 
+void VescRunner::connect()
+{
+  auto vesc = std::make_unique<vesc_driver::VescInterface>(
+    std::string(),
+    boost::bind(&VescRunner::on_packet, this, boost::placeholders::_1),
+    boost::bind(&VescRunner::on_error, this, boost::placeholders::_1));
+  mode_ = kInitializing;
+  fw_major_ = -1;
+  fw_minor_ = -1;
+  vesc->connect(cfg_.port);
+  vesc_ = std::move(vesc);
+}
+
 void VescRunner::loop()
 {
   const auto period =
     std::chrono::duration<double>(1.0 / cfg_.telemetry_hz);
+  auto next_try = std::chrono::steady_clock::now();
   while (running_.load(std::memory_order_relaxed)) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!vesc_ || !vesc_->isConnected()) {
-      RCLCPP_ERROR_THROTTLE(
-        logger_, clock_, 2000, "VESC serial disconnected");
-    } else if (mode_ == kInitializing) {
-      vesc_->requestFWVersion();
-      if (fw_major_ >= 0 && fw_minor_ >= 0) {
-        RCLCPP_INFO(
-          logger_, "Connected to VESC firmware %d.%d", fw_major_, fw_minor_);
-        mode_ = kOperating;
+    try {
+      if (!vesc_) {
+        if (t0 >= next_try) {
+          next_try = t0 + std::chrono::seconds(1);
+          connect();
+        }
+      } else if (mode_ == kInitializing) {
+        vesc_->requestFWVersion();
+        if (fw_major_ >= 0 && fw_minor_ >= 0) {
+          RCLCPP_INFO(
+            logger_, "Connected to VESC firmware %d.%d", fw_major_, fw_minor_);
+          mode_ = kOperating;
+        }
+      } else {
+        vesc_->requestState();
       }
-    } else {
-      vesc_->requestState();
+    } catch (const std::exception & e) {  // the port is gone; the controller sees no_vesc
+      RCLCPP_ERROR_THROTTLE(
+        logger_, clock_, 5000, "VESC %s: %s; trying again every second", cfg_.port.c_str(), e.what());
+      vesc_.reset();
     }
 
     const auto elapsed = std::chrono::steady_clock::now() - t0;

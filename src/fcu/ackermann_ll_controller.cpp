@@ -1,16 +1,29 @@
 #include "composite_sensing/fcu/ackermann_ll_controller.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 
 #include "composite_sensing/fcu/ll_controller_registry.hpp"
 #include "composite_sensing/fcu/mavlink_bridge.hpp"
+#include "composite_sensing/health.hpp"
 
 namespace composite_sensing::fcu
 {
+namespace
+{
+
+constexpr uint32_t kRoverHold = 4;
+constexpr uint32_t kRoverGuided = 15;
+constexpr double kHeartbeatTimeoutS = 3.0;  // ArduPilot sends it at 1 Hz
+
+}  // namespace
 
 AckermannLlController::AckermannLlController(MavlinkBridge & bridge, const Params & params)
-: bridge_(bridge), p_(params), throttle_slew_(params.throttle_delta)
+: bridge_(bridge), p_(params), throttle_slew_(params.throttle_delta), hold_(params.hold)
 {
   max_rated_speed_ = 2.0f * p_.kv_correction_factor * p_.motor_kv * p_.nominal_voltage /
     std::fabs(p_.erpm_gain);
@@ -23,22 +36,20 @@ void AckermannLlController::lpf(const Vec3 & measurement, Vec3 & estimate)
   estimate.z = p_.LPF_tau * measurement.z + (1.0f - p_.LPF_tau) * estimate.z;
 }
 
-void AckermannLlController::rpy_from_quat_wxyz(float w, float x, float y, float z)
+double AckermannLlController::steady_s()
 {
-  const float q[4] = {x, y, z, w};
-  rpy_.x = std::asin(2.0f * (q[0] * q[2] - q[3] * q[1]));
-  rpy_.y = std::atan2(
-    2.0f * (q[0] * q[3] + q[1] * q[2]),
-    1.0f - 2.0f * (q[2] * q[2] + q[3] * q[3]));
-  rpy_.z = std::atan2(
-    2.0f * (q[0] * q[1] + q[2] * q[3]),
-    1.0f - 2.0f * (q[1] * q[1] + q[2] * q[2]));
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 void AckermannLlController::update_vesc(const VescSample & vesc)
 {
   std::lock_guard<std::mutex> lock(mu_);
-  vesc_init_ = true;
+  vesc_t_ = steady_s();
+  vesc_nan_ = !std::isfinite(
+    vesc.speed + vesc.voltage_input + vesc.duty_cycle + vesc.current_input);
+  if (vesc_nan_) {
+    return;  // K_drag_ is a running mean: one NaN would stay in it
+  }
   wheelspeed_ = vesc.speed / p_.erpm_gain;
   voltage_input_ = vesc.voltage_input;
   const float power_applied = std::fabs(vesc.duty_cycle * vesc.current_input);
@@ -64,7 +75,7 @@ void AckermannLlController::update_rc(const RcSample & rc)
   semi_wheelspeed_ = p_.wheelspeed_max * throttle_frac;
   // Auto cap is forward-only: stick at/below trim → 0, full → wheelspeed_max.
   auto_wheelspeed_limit_ = p_.wheelspeed_max * std::max(0.0f, throttle_frac);
-  channel_init_ = true;
+  rc_t_ = steady_s();
 
   const int mode_switch = static_cast<int>(channels[4]);
   if (mode_switch < 1200) {
@@ -88,121 +99,136 @@ void AckermannLlController::update_rc(const RcSample & rc)
 void AckermannLlController::update_mode(const FcuStateSample & state)
 {
   std::lock_guard<std::mutex> lock(mu_);
-  mode_init_ = true;
+  state_t_ = steady_s();
   guided_ = state.guided && state.armed;
 }
 
 void AckermannLlController::update_auto(float steering_rad, float speed_mps)
 {
   std::lock_guard<std::mutex> lock(mu_);
-  auto_init_ = true;
+  auto_t_ = steady_s();
+  auto_nan_ = !std::isfinite(steering_rad) || !std::isfinite(speed_mps);
   auto_steering_ = steering_rad;
   auto_wheelspeed_ = speed_mps;
 }
 
-AckermannLlController::ManualCommand AckermannLlController::compute(const ImuSample & imu)
+void AckermannLlController::update_lidar_ok()
 {
-  ManualCommand out;
-  bool channel_init = false;
-  bool mode_init = false;
-  bool vesc_init = false;
-  int switch_pos = 0;
-  bool guided = false;
-  bool auto_init = false;
-  float semi_steering = 0.0f;
-  float semi_wheelspeed = 0.0f;
-  float auto_steering = 0.0f;
-  float auto_wheelspeed = 0.0f;
-  float auto_wheelspeed_limit = 0.0f;
-  bool safe_mode = true;
-  float steering_max = 0.488f;
-  float steering_offset = 0.0f;
-
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    imu_init_ = true;
-    const Vec3 rot_bf_meas{imu.gx, imu.gy, imu.gz};
-    const Vec3 acc_bf_meas{imu.ax, imu.ay, imu.az};
-    lpf(acc_bf_meas, acc_bf_);
-    rot_bf_ = rot_bf_meas;
-    if (imu.has_orientation) {
-      rpy_from_quat_wxyz(imu.qw, imu.qx, imu.qy, imu.qz);
-    }
-
-    channel_init = channel_init_;
-    mode_init = mode_init_;
-    vesc_init = vesc_init_;
-    switch_pos = switch_pos_;
-    guided = guided_;
-    auto_init = auto_init_;
-    semi_steering = semi_steering_;
-    semi_wheelspeed = semi_wheelspeed_;
-    auto_steering = auto_steering_;
-    auto_wheelspeed = auto_wheelspeed_;
-    auto_wheelspeed_limit = auto_wheelspeed_limit_;
-    safe_mode = p_.safe_mode;
-    steering_max = p_.steering_max;
-    steering_offset = p_.steering_offset;
-  }
-
-  if (!channel_init || !mode_init || !vesc_init || switch_pos == 0) {
-    return out;
-  }
-  if ((switch_pos == 2 && guided) && !auto_init) {
-    return out;
-  }
-  if (!(switch_pos >= 1 && guided)) {
-    return out;
-  }
-
-  float wheelspeed_setpoint = 0.0f;
-  float steering_setpoint = 0.0f;
-  if (switch_pos == 1) {
-    wheelspeed_setpoint = semi_wheelspeed;
-    steering_setpoint = semi_steering;
-  } else {
-    wheelspeed_setpoint = std::min(auto_wheelspeed, auto_wheelspeed_limit);
-    steering_setpoint = auto_steering;
-  }
-
-  bool intervention = false;
-  if (safe_mode) {
-    steering_setpoint = steering_limiter(steering_setpoint, intervention);
-  }
-  const float throttle_duty = speed_controller(wheelspeed_setpoint);
-
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    last_steering_rad_ = steering_setpoint;
-    out.k_drag = K_drag_;
-    out.wheelspeed_error = wheelspeed_setpoint - wheelspeed_;
-  }
-
-  out.active = true;
-  out.intervention = intervention;
-  out.steering_norm = std::clamp((steering_setpoint - steering_offset) / steering_max, -1.0f, 1.0f);
-  out.throttle_duty = throttle_duty;
-  out.wheelspeed_setpoint = wheelspeed_setpoint;
-  out.steering_setpoint = steering_setpoint;
-  return out;
+  std::lock_guard<std::mutex> lock(mu_);
+  lidar_ok_t_ = steady_s();
 }
 
-LlStatus AckermannLlController::tick_imu(const ImuSample & imu)
+bool AckermannLlController::update_hold(const ImuSample * imu, double now_s)
 {
-  const ManualCommand cmd = compute(imu);
-  LlStatus status;
-  status.active = cmd.active;
-  status.intervention = cmd.intervention;
-  if (!cmd.active) {
-    return status;
+  const bool imu_nan = imu != nullptr && !std::isfinite(
+    imu->ax + imu->ay + imu->az + imu->gx + imu->gy + imu->gz +
+    imu->qw + imu->qx + imu->qy + imu->qz);
+  hold_.set(HoldReason::kNanCommand, auto_nan_);
+  hold_.set(HoldReason::kStaleCommand, now_s - auto_t_ > p_.input_timeout_s);
+  hold_.set(
+    HoldReason::kLidarUnhealthy,
+    p_.lidar_timeout_s > 0.0 && now_s - lidar_ok_t_ > p_.lidar_timeout_s);
+  hold_.set(HoldReason::kNanSensor, imu_nan || vesc_nan_);
+  hold_.set(HoldReason::kStaleImu, imu == nullptr);
+  hold_.set(HoldReason::kStaleRc, now_s - rc_t_ > p_.rc_timeout_s);
+  hold_.set(HoldReason::kNoFcu, now_s - state_t_ > kHeartbeatTimeoutS);
+  hold_.set(HoldReason::kNoVesc, now_s - vesc_t_ > p_.input_timeout_s);
+  if (imu != nullptr && !imu_nan) {
+    lpf({imu->ax, imu->ay, imu->az}, acc_bf_);
+    rot_bf_ = {imu->gx, imu->gy, imu->gz};
+    if (imu->has_orientation) {
+      roll_ = roll_from_quat(imu->qw, imu->qx, imu->qy, imu->qz);
+    }
   }
+  // ArduPilot leaves GUIDED when we put it in HOLD, so hold_requested_ stands in for guided_ then.
+  const bool engaged = switch_pos_ >= 1 && (guided_ || hold_requested_);
+  return hold_.update(
+    now_s, !engaged ? HoldMode::Drive::kManual :
+    switch_pos_ == 1 ? HoldMode::Drive::kSemi : HoldMode::Drive::kAuto);
+}
+
+LlStatus AckermannLlController::hold_status(double now_s) const
+{
+  LlStatus status;
+  status.hold = true;
+  status.hold_reason = hold_.reason();
+  status.diagnostics.push_back({"hold_s", std::to_string(hold_.held_for(now_s))});
+  status.diagnostics.push_back({"flags_now", hold_.flags_text()});
+  status.diagnostics.push_back(
+    {"ends", p_.hold.auto_resume ?
+      "after " + std::to_string(p_.hold.resume_after_s) + " s of good inputs" :
+      "when the switch goes to manual and back"});
+  return status;
+}
+
+std::string AckermannLlController::health() const
+{
+  std::lock_guard<std::mutex> lock(mu_);
+  return hold_.held() ? "hold: " + hold_.reason() : hold_.flags_text();
+}
+
+void AckermannLlController::send(float steering_norm, float throttle_duty)
+{
   ManualControlCmd mc;
   mc.x = 1000.0f;
-  mc.y = -cmd.steering_norm * 1000.0f;
-  mc.z = std::max(0.0f, cmd.throttle_duty * 1000.0f);
+  mc.y = -steering_norm * 1000.0f;
+  mc.z = std::max(0.0f, throttle_duty * 1000.0f);
   mc.r = 1000.0f;
   bridge_.send_manual_control(mc);
+}
 
+LlStatus AckermannLlController::tick(const ImuSample * imu, double now_s)
+{
+  enum class Do {kNothing, kRelease, kNeutral, kDrive} todo = Do::kNothing;
+  std::optional<uint32_t> mode;
+  LlStatus status;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (switch_pos_ == 0) {
+      hold_requested_ = false;  // the driver has the car; the switch sets ArduPilot's mode
+    }
+    if (update_hold(imu, now_s)) {
+      status = hold_status(now_s);
+      todo = Do::kNeutral;
+      mode = kRoverHold;
+      hold_requested_ = true;
+      held_t_ = now_s;
+    } else if (switch_pos_ >= 1 && hold_requested_ && !(guided_ && state_t_ > held_t_)) {
+      // Neutral until a heartbeat from after the hold says GUIDED: an older one may predate our HOLD.
+      todo = Do::kNeutral;
+      mode = kRoverGuided;
+    } else if (switch_pos_ >= 1 && guided_) {
+      todo = Do::kDrive;
+      hold_requested_ = false;
+    } else if (overriding_) {
+      todo = Do::kRelease;
+    }
+    if (todo != Do::kDrive) {
+      throttle_slew_.reset();
+      speed_integral_ = 0.0f;
+      last_steering_rad_ = 0.0f;
+    }
+    overriding_ = todo == Do::kDrive || todo == Do::kNeutral;
+  }
+  if (mode) {
+    bridge_.request_mode(*mode);
+  }
+  if (todo == Do::kNeutral) {
+    send(0.0f, 0.0f);
+  } else if (todo == Do::kRelease) {
+    // ArduPilot drops an override at once on INT16_MAX; without this it keeps the last one for
+    // RC_OVERRIDE_TIME (3 s).
+    constexpr float kIgnore = std::numeric_limits<int16_t>::max();
+    bridge_.send_manual_control({kIgnore, kIgnore, kIgnore, kIgnore, 0});
+  }
+  if (todo != Do::kDrive) {
+    return status;
+  }
+
+  const ManualCommand cmd = compute();
+  send(cmd.steering_norm, cmd.throttle_duty);
+  status.active = true;
+  status.intervention = cmd.intervention;
   status.diagnostics.push_back({"intervention", std::to_string(cmd.intervention)});
   status.diagnostics.push_back({"wheelspeed_setpoint", std::to_string(cmd.wheelspeed_setpoint)});
   status.diagnostics.push_back({"steering_setpoint", std::to_string(cmd.steering_setpoint)});
@@ -212,11 +238,46 @@ LlStatus AckermannLlController::tick_imu(const ImuSample & imu)
   return status;
 }
 
+// Only with every input fresh and finite: tick() holds otherwise.
+AckermannLlController::ManualCommand AckermannLlController::compute()
+{
+  ManualCommand out;
+  float wheelspeed_setpoint = 0.0f;
+  float steering_setpoint = 0.0f;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (switch_pos_ == 1) {
+      wheelspeed_setpoint = semi_wheelspeed_;
+      steering_setpoint = semi_steering_;
+    } else {
+      wheelspeed_setpoint = std::min(auto_wheelspeed_, auto_wheelspeed_limit_);
+      steering_setpoint = auto_steering_;
+    }
+  }
+
+  if (p_.safe_mode) {
+    steering_setpoint = steering_limiter(steering_setpoint, out.intervention);
+  }
+  out.throttle_duty = speed_controller(wheelspeed_setpoint);
+
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_steering_rad_ = steering_setpoint;
+    out.k_drag = K_drag_;
+    out.wheelspeed_error = wheelspeed_setpoint - wheelspeed_;
+  }
+  out.steering_norm = std::clamp(
+    (steering_setpoint - p_.steering_offset) / p_.steering_max, -1.0f, 1.0f);
+  out.wheelspeed_setpoint = wheelspeed_setpoint;
+  out.steering_setpoint = steering_setpoint;
+  return out;
+}
+
 bool AckermannLlController::plant_feedback(
   float & steering_rad, float & wheelspeed_mps) const
 {
   std::lock_guard<std::mutex> lock(mu_);
-  if (!vesc_init_) {
+  if (vesc_t_ == kNever) {
     return false;
   }
   steering_rad = last_steering_rad_;
@@ -263,10 +324,10 @@ float AckermannLlController::steering_limiter(float steering_setpoint, bool & in
 
   const float steering_input_temp = steering_setpoint;
   const float steering_limit_max =
-    std::atan2(p_.wheelbase * (Aylim - 9.81f * std::sin(rpy_.x)), whspd2) +
+    std::atan2(p_.wheelbase * (Aylim - 9.81f * std::sin(roll_)), whspd2) +
     p_.steer_slack * p_.steering_max;
   const float steering_limit_min =
-    -std::atan2(p_.wheelbase * (Aylim + 9.81f * std::sin(rpy_.x)), whspd2) -
+    -std::atan2(p_.wheelbase * (Aylim + 9.81f * std::sin(roll_)), whspd2) -
     p_.steer_slack * p_.steering_max;
 
   steering_setpoint = std::min(
@@ -309,6 +370,15 @@ void AckermannLlController::setup_subscriptions(rclcpp::Node & node)
         static_cast<float>(msg->drive.steering_angle),
         static_cast<float>(msg->drive.speed));
     });
+  health_sub_ = node.create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    kHealthTopic, 10,
+    [this](const diagnostic_msgs::msg::DiagnosticArray::SharedPtr msg) {
+      for (const auto & s : msg->status) {
+        if (s.name == "lidar" && s.level == s.OK) {
+          update_lidar_ok();
+        }
+      }
+    });
   limits_pub_ = node.create_publisher<ackermann_msgs::msg::AckermannDriveStamped>(
     "/control_limits", 1);
 }
@@ -345,6 +415,12 @@ AckermannLlController::Params params_from_node(rclcpp::Node & node)
     static_cast<float>(node.declare_parameter("ll.throttle_pwm_zero", 1500.0));
   lp.throttle_pwm_full =
     static_cast<float>(node.declare_parameter("ll.throttle_pwm_full", 2000.0));
+  lp.input_timeout_s = node.declare_parameter("ll.input_timeout_s", 0.1);
+  lp.rc_timeout_s = node.declare_parameter("ll.rc_timeout_s", 0.5);
+  lp.lidar_timeout_s = node.declare_parameter("ll.lidar_timeout_s", 1.0);
+  // false: the driver has to switch to manual and back to auto to end a hold.
+  lp.hold.auto_resume = node.declare_parameter("ll.hold.auto_resume", true);
+  lp.hold.resume_after_s = node.declare_parameter("ll.hold.resume_after_s", 1.0);
   return lp;
 }
 

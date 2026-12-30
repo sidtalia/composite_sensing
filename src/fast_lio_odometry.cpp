@@ -108,6 +108,9 @@ bool esti_plane(Eigen::Matrix<T, 4, 1> & pca, const PointVector & point, T thres
   return true;
 }
 
+constexpr size_t kMaxPending = 20;    // scans, 2 s
+constexpr size_t kMaxImuBuf = 2000;   // samples, 10 s
+
 struct PendingScan
 {
   double beg{0};
@@ -140,6 +143,8 @@ public:
 
   // Of the last scan, for lio_pos_sigma().
   double clip_share{0};
+  double max_imu_gap{0};
+  double max_scan_gap{0};
 
   // false → scan consumed by init, no undistorted cloud.
   bool process(
@@ -251,6 +256,9 @@ private:
       double dt = (head.t < last_lidar_end_time_)
         ? (tail.t - last_lidar_end_time_)
         : (tail.t - head.t);
+      if (last_lidar_end_time_ > 0) {
+        max_imu_gap = std::max(max_imu_gap, tail.t - head.t);
+      }
       in.acc = acc_avr;
       in.gyro = angvel_avr;
       kf.predict(dt, Qn, in);
@@ -278,6 +286,9 @@ private:
     kf.predict(dt_end, Qn, in);
     imu_state = kf.get_x();
     last_imu_ = imu_in.back();
+    if (last_lidar_end_time_ > 0) {
+      max_scan_gap = std::max(max_scan_gap, end - last_lidar_end_time_);
+    }
     last_lidar_end_time_ = end;
 
     if (pcl_out.points.empty() || poses.size() < 2) {
@@ -799,7 +810,9 @@ struct LioCore
     for (size_t i = 0; i < 6; ++i) {
       odom.pose_cov[i * 7] = i < 3 ? s * s : kLioRotSigma * kLioRotSigma;
     }
-    odom.valid = true;
+    // The scan matching cannot tell: tens of metres off, it still finds planes for 87 % of the points.
+    odom.valid = imu.max_imu_gap <= FastLioOdometry::kMaxImuGapS &&
+      imu.max_scan_gap <= FastLioOdometry::kMaxScanGapS;
     return odom;
   }
 
@@ -1000,6 +1013,9 @@ std::vector<FastLioScan> FastLioOdometry::push_imu(const std::vector<LidarImuSam
       continue;
     }
     impl_->imu_buf.push_back(sample);
+    if (impl_->imu_buf.size() > kMaxImuBuf) {
+      impl_->imu_buf.pop_front();
+    }
   }
   return impl_->drain();
 }
@@ -1043,6 +1059,9 @@ std::vector<FastLioScan> FastLioOdometry::push_cloud(const LidarFrame & raw)
   }
   scan.meta.frame_id = raw.frame_id;
   impl_->pending.push_back(std::move(scan));
+  if (impl_->pending.size() > kMaxPending) {
+    impl_->pending.pop_front();
+  }
   return impl_->drain();
 }
 
@@ -1054,6 +1073,21 @@ bool FastLioOdometry::initialized() const
 size_t FastLioOdometry::pending_scans() const
 {
   return impl_->pending.size();
+}
+
+double FastLioOdometry::imu_gap_s() const
+{
+  return impl_->imu.max_imu_gap;
+}
+
+double FastLioOdometry::scan_gap_s() const
+{
+  return impl_->imu.max_scan_gap;
+}
+
+bool FastLioOdometry::lost() const
+{
+  return imu_gap_s() > kMaxImuGapS || scan_gap_s() > kMaxScanGapS;
 }
 
 void FastLioOdometry::correct(const std::vector<Eigen::Isometry3d> & T_map_kf)

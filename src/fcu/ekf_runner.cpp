@@ -125,11 +125,13 @@ EkfRunner::~EkfRunner()
   stop();
 }
 
-void EkfRunner::start(FcuBus & bus, const Config & config, OdomCallback odom_cb)
+void EkfRunner::start(
+  FcuBus & bus, const Config & config, OdomCallback odom_cb, FusedGpsCallback gps_cb)
 {
   stop();
   cfg_ = config;
   odom_cb_ = std::move(odom_cb);
+  gps_cb_ = std::move(gps_cb);
   worker_.start(
     bus, cfg_.ekf_cpu,
     [this](FcuBus & b, std::atomic<bool> & running) {loop(b, running);});
@@ -139,6 +141,7 @@ void EkfRunner::stop()
 {
   worker_.stop();
   odom_cb_ = nullptr;
+  gps_cb_ = nullptr;
 }
 
 void EkfRunner::hard_restart(FcuBus & bus)
@@ -150,8 +153,9 @@ void EkfRunner::hard_restart(FcuBus & bus)
     cfg_.ext_nav_origin_lat, cfg_.ext_nav_origin_lon, cfg_.ext_nav_origin_hgt);
   Config cfg = cfg_;
   OdomCallback cb = odom_cb_;
+  FusedGpsCallback gps_cb = gps_cb_;
   stop();
-  start(bus, cfg, std::move(cb));
+  start(bus, cfg, std::move(cb), std::move(gps_cb));
 }
 
 void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
@@ -221,6 +225,7 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   uint32_t last_baro_ms = 0;
 
   bool mag_disabled_after_init = false;
+  rclcpp::Time last_fix(0, 0, RCL_ROS_TIME);
 
   while (running.load(std::memory_order_relaxed)) {
     if (!bus.imu.wait_new(last_seq, imu, running)) {
@@ -285,6 +290,7 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
     if (cfg_.enable_gps && cfg.gps[0].enabled &&
       bus.gps.consume_fresh(gps) && gps.fix_type >= 3)
     {
+      last_fix = gps.stamp;
       float vel_ned[3] = {0, 0, 0};
       const float course_rad = gps.cog_deg * static_cast<float>(M_PI / 180.0);
       vel_ned[0] = gps.vel_m_s * std::cos(course_rad);
@@ -381,6 +387,27 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
     nav_s.vel_body[1] = vel_ros[1];
     nav_s.vel_body[2] = vel_ros[2];
     bus.ekf_nav.write(nav_s);
+
+    if (gps_cb_ && cfg_.fuse_gps) {
+      // The filter's reference is what its GPS fixes were measured against, so this undoes it.
+      float ned[3] = {st[7], st[8], st[9]};
+      double lat = 0.0, lon = 0.0;
+      float hgt = 0.0f;
+      calcLLH(ned, lat, lon, hgt, core->latRef, core->lonRef, core->hgtRef);
+      sensor_msgs::msg::NavSatFix fix;
+      fix.header.stamp = imu.stamp;
+      fix.header.frame_id = cfg_.base_frame;
+      fix.latitude = lat * 180.0 / M_PI;
+      fix.longitude = lon * 180.0 / M_PI + 180.0;  // the filter keeps longitude minus pi
+      fix.altitude = hgt;
+      fix.status.status = (imu.stamp - last_fix).seconds() < 2.0 ?
+        sensor_msgs::msg::NavSatStatus::STATUS_FIX : sensor_msgs::msg::NavSatStatus::STATUS_NO_FIX;
+      fix.position_covariance[0] = core->P[8][8];
+      fix.position_covariance[4] = core->P[7][7];
+      fix.position_covariance[8] = core->P[9][9];
+      fix.position_covariance_type = sensor_msgs::msg::NavSatFix::COVARIANCE_TYPE_DIAGONAL_KNOWN;
+      gps_cb_(fix);
+    }
 
     ++imu_ticks_since_pub;
     if (imu_ticks_since_pub < pub_every) {

@@ -5,48 +5,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <stdexcept>
 #include <vector>
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <NvInfer.h>
 #include <opencv2/imgproc.hpp>
 
 #include "composite_sensing/disparity_to_depth.hpp"
+#include "trt_stereo.hpp"
 
 namespace composite_sensing {
 namespace {
-
-class TrtLogger : public nvinfer1::ILogger
-{
-public:
-  void log(Severity severity, const char * msg) noexcept override
-  {
-    if (severity <= Severity::kWARNING) {
-      std::fprintf(stderr, "ffs-trt: %s\n", msg);
-    }
-  }
-};
-
-void cuda_check(cudaError_t e, const char * what)
-{
-  if (e != cudaSuccess) {
-    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-  }
-}
-
-int elem_size(nvinfer1::DataType t)
-{
-  if (t == nvinfer1::DataType::kHALF) {
-    return 2;
-  }
-  if (t == nvinfer1::DataType::kFLOAT) {
-    return 4;
-  }
-  throw std::runtime_error("FFS tensor dtype is not fp16 or fp32");
-}
 
 constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
 constexpr float kInvStd[3] = {1.f / 0.229f, 1.f / 0.224f, 1.f / 0.225f};
@@ -54,10 +22,7 @@ constexpr float kInvStd[3] = {1.f / 0.229f, 1.f / 0.224f, 1.f / 0.225f};
 }  // namespace
 
 struct FfsDepthBackend::Impl {
-  TrtLogger logger;
-  nvinfer1::IRuntime * runtime{nullptr};
-  nvinfer1::ICudaEngine * engine{nullptr};
-  nvinfer1::IExecutionContext * context{nullptr};
+  TrtEngine trt;
   cudaStream_t stream{};
   bool dynamic_batch{false};
   int batch{1};
@@ -82,9 +47,6 @@ struct FfsDepthBackend::Impl {
     cudaFree(d_left);
     cudaFree(d_right);
     cudaFree(d_disp);
-    delete context;
-    delete engine;
-    delete runtime;
   }
 };
 
@@ -95,35 +57,19 @@ FfsDepthBackend::FfsDepthBackend(const std::string & engine_path, float max_disp
   if (engine_path.empty()) {
     throw std::runtime_error("FFS requires an engine path (no silent fallback)");
   }
-  std::ifstream in(engine_path, std::ios::binary);
-  if (!in) {
-    throw std::runtime_error("FFS engine not found at " + engine_path);
-  }
-  std::vector<char> blob((std::istreambuf_iterator<char>(in)), {});
-  impl_->runtime = nvinfer1::createInferRuntime(impl_->logger);
-  if (!impl_->runtime) {
-    throw std::runtime_error("createInferRuntime failed");
-  }
-  impl_->engine = impl_->runtime->deserializeCudaEngine(blob.data(), blob.size());
-  if (!impl_->engine) {
-    throw std::runtime_error("deserializeCudaEngine failed");
-  }
-  impl_->context = impl_->engine->createExecutionContext();
-  if (!impl_->context) {
-    throw std::runtime_error("createExecutionContext failed");
-  }
+  impl_->trt.load(engine_path);
 
-  const nvinfer1::Dims in_dims = impl_->engine->getTensorShape("left_image");
-  const nvinfer1::Dims right_dims = impl_->engine->getTensorShape("right_image");
+  const nvinfer1::Dims in_dims = impl_->trt.engine->getTensorShape("left_image");
+  const nvinfer1::Dims right_dims = impl_->trt.engine->getTensorShape("right_image");
   if (in_dims.nbDims != 4 || right_dims.nbDims != 4) {
     throw std::runtime_error("FFS input is not NCHW");
   }
   if (in_dims.d[1] != 3 && in_dims.d[1] != -1) {
     throw std::runtime_error("FFS input channels are not 3");
   }
-  const nvinfer1::Dims opt = impl_->engine->getProfileShape(
+  const nvinfer1::Dims opt = impl_->trt.engine->getProfileShape(
     "left_image", 0, nvinfer1::OptProfileSelector::kOPT);
-  const nvinfer1::Dims maxd = impl_->engine->getProfileShape(
+  const nvinfer1::Dims maxd = impl_->trt.engine->getProfileShape(
     "left_image", 0, nvinfer1::OptProfileSelector::kMAX);
   impl_->dynamic_batch = in_dims.d[0] < 0;
   impl_->batch = impl_->dynamic_batch ? maxd.d[0] : in_dims.d[0];
@@ -137,8 +83,8 @@ FfsDepthBackend::FfsDepthBackend(const std::string & engine_path, float max_disp
   }
   batch_ = impl_->batch;
 
-  impl_->in_type = impl_->engine->getTensorDataType("left_image");
-  impl_->disp_type = impl_->engine->getTensorDataType("disparity");
+  impl_->in_type = impl_->trt.engine->getTensorDataType("left_image");
+  impl_->disp_type = impl_->trt.engine->getTensorDataType("disparity");
   const int pixels = impl_->in_h * impl_->in_w;
   const int slots = impl_->batch * 3 * pixels;
   const size_t in_bytes = static_cast<size_t>(slots) * elem_size(impl_->in_type);
@@ -152,9 +98,9 @@ FfsDepthBackend::FfsDepthBackend(const std::string & engine_path, float max_disp
   impl_->host_right.resize(static_cast<size_t>(slots));
   impl_->host_half.resize(static_cast<size_t>(slots));
   impl_->host_disp.resize(static_cast<size_t>(impl_->batch * pixels));
-  if (!impl_->context->setTensorAddress("left_image", impl_->d_left) ||
-    !impl_->context->setTensorAddress("right_image", impl_->d_right) ||
-    !impl_->context->setTensorAddress("disparity", impl_->d_disp))
+  if (!impl_->trt.context->setTensorAddress("left_image", impl_->d_left) ||
+    !impl_->trt.context->setTensorAddress("right_image", impl_->d_right) ||
+    !impl_->trt.context->setTensorAddress("disparity", impl_->d_disp))
   {
     throw std::runtime_error("setTensorAddress failed");
   }
@@ -216,13 +162,13 @@ void FfsDepthBackend::infer(
     const int slots = B;
     if (impl_->dynamic_batch) {
       nvinfer1::Dims4 shape{slots, 3, model_h, model_w};
-      if (!impl_->context->setInputShape("left_image", shape) ||
-        !impl_->context->setInputShape("right_image", shape))
+      if (!impl_->trt.context->setInputShape("left_image", shape) ||
+        !impl_->trt.context->setInputShape("right_image", shape))
       {
         throw std::runtime_error("FFS setInputShape failed");
       }
     }
-    const nvinfer1::Dims od = impl_->context->getTensorShape("disparity");
+    const nvinfer1::Dims od = impl_->trt.context->getTensorShape("disparity");
     int64_t disp_count = 1;
     for (int i = 0; i < od.nbDims; ++i) {
       if (od.d[i] < 0) {
@@ -257,56 +203,18 @@ void FfsDepthBackend::infer(
     fill(false, impl_->host_left.data());
     fill(true, impl_->host_right.data());
 
-    auto upload = [&](float * host, void * device) {
-      const size_t nfloat = static_cast<size_t>(slots) * 3 * pixels;
-      if (impl_->in_type == nvinfer1::DataType::kHALF) {
-        for (size_t i = 0; i < nfloat; ++i) {
-          impl_->host_half[i] = __half_as_ushort(__float2half(host[i]));
-        }
-        cuda_check(
-          cudaMemcpyAsync(
-            device, impl_->host_half.data(), nfloat * sizeof(uint16_t),
-            cudaMemcpyHostToDevice, impl_->stream),
-          "H2D half");
-      } else {
-        cuda_check(
-          cudaMemcpyAsync(
-            device, host, nfloat * sizeof(float), cudaMemcpyHostToDevice, impl_->stream),
-          "H2D float");
-      }
-    };
-    upload(impl_->host_left.data(), impl_->d_left);
-    if (impl_->in_type == nvinfer1::DataType::kHALF) {
-      cuda_check(cudaStreamSynchronize(impl_->stream), "sync left");
-    }
-    upload(impl_->host_right.data(), impl_->d_right);
-    cuda_check(cudaStreamSynchronize(impl_->stream), "sync inputs");
-    if (!impl_->context->enqueueV3(impl_->stream)) {
+    const size_t n_in = static_cast<size_t>(slots) * 3 * pixels;
+    to_device(
+      impl_->host_left.data(), impl_->d_left, n_in, impl_->in_type, impl_->host_half, impl_->stream);
+    to_device(
+      impl_->host_right.data(), impl_->d_right, n_in, impl_->in_type, impl_->host_half, impl_->stream);
+    if (!impl_->trt.context->enqueueV3(impl_->stream)) {
       throw std::runtime_error("FFS enqueueV3 failed");
     }
 
-    const int out_n = slots * pixels;
-    if (impl_->disp_type == nvinfer1::DataType::kHALF) {
-      cuda_check(
-        cudaMemcpyAsync(
-          impl_->host_half.data(), impl_->d_disp,
-          static_cast<size_t>(out_n) * sizeof(uint16_t),
-          cudaMemcpyDeviceToHost, impl_->stream),
-        "D2H half");
-      cuda_check(cudaStreamSynchronize(impl_->stream), "sync");
-      for (int i = 0; i < out_n; ++i) {
-        impl_->host_disp[static_cast<size_t>(i)] =
-          __half2float(__ushort_as_half(impl_->host_half[static_cast<size_t>(i)]));
-      }
-    } else {
-      cuda_check(
-        cudaMemcpyAsync(
-          impl_->host_disp.data(), impl_->d_disp,
-          static_cast<size_t>(out_n) * sizeof(float),
-          cudaMemcpyDeviceToHost, impl_->stream),
-        "D2H float");
-      cuda_check(cudaStreamSynchronize(impl_->stream), "sync");
-    }
+    to_host(
+      impl_->d_disp, impl_->host_disp.data(), static_cast<size_t>(slots) * pixels, impl_->disp_type,
+      impl_->host_half, impl_->stream);
 
     const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
@@ -328,11 +236,9 @@ void FfsDepthBackend::infer(
       result.depth_m.resize(static_cast<size_t>(out_w) * kh);
       const float * disp_s = impl_->host_disp.data() + static_cast<size_t>(s) * pixels;
       for (int y = 0; y < kh; ++y) {
-        for (int x = 0; x < out_w; ++x) {
-          const float disp = disp_s[y * model_w + x];
-          result.depth_m[static_cast<size_t>(y * out_w + x)] = disparity_to_depth_m(
-            disp, result.fx, pair.baseline_m, impl_->max_disparity_px);
-        }
+        row_to_depth(
+          disp_s + static_cast<size_t>(y) * model_w, out_w, result.fx, pair.baseline_m,
+          impl_->max_disparity_px, result.depth_m.data() + static_cast<size_t>(y) * out_w);
       }
       result.infer_ms = ms / n;
       out.push_back(std::move(result));

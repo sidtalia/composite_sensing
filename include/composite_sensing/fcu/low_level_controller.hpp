@@ -13,6 +13,9 @@ struct LlStatus
 {
   bool active{false};
   bool intervention{false};
+  /** Standing still on purpose; hold_reason says why. */
+  bool hold{false};
+  std::string hold_reason;
   /** Generic k/v pairs published on /low_level_diagnostics. */
   std::vector<std::pair<std::string, std::string>> diagnostics;
 };
@@ -39,6 +42,10 @@ public:
     return false;
   }
   virtual LlStatus tick_imu(const ImuSample & imu) = 0;
+  /** Instead of tick_imu when no IMU sample came for LlRunner::kImuTimeout. */
+  virtual LlStatus tick_no_imu() {return {};}
+  /** What stops this controller from driving, in a few words; empty = nothing. */
+  virtual std::string health() const {return {};}
 };
 
 }  // namespace composite_sensing::fcu

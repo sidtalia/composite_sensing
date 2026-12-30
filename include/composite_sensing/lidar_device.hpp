@@ -34,17 +34,9 @@ struct LidarFrame
 
 struct LidarOpenConfig
 {
-  std::string backend{"unitree"};  // unitree | ouster | livox (adapters)
-  std::string port{"/dev/ttyUSB0"};
-  uint32_t baudrate{2000000};
-  uint16_t cloud_scan_num{18};
-  float rotate_yaw_bias{0.f};
-  float range_scale{0.001f};
-  float range_bias{0.f};
   float range_max{kLidarRangeMaxM};
   float range_min{0.4f};
-  std::string frame_id{"unilidar_lidar"};
-  // UDP / vendor-specific (ignored by serial Unitree)
+  std::string frame_id{"livox_frame"};
   std::string lidar_ip;
   std::string local_ip;
   uint16_t lidar_port{0};

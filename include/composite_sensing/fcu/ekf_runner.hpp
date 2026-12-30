@@ -7,6 +7,7 @@
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/logger.hpp>
+#include <sensor_msgs/msg/nav_sat_fix.hpp>
 
 #include "composite_sensing/fcu/fcu_slots.hpp"
 #include "composite_sensing/fcu/imu_paced_worker.hpp"
@@ -56,8 +57,6 @@ public:
     float mag_interference_gain{0.0f};
     /** gps_compass | lidar_icp — selects init_ref only (IMU_AHRS vs EXT_NAV). */
     std::string ext_nav_align{"gps_compass"};
-    /** Used only for wait-for-ICP log messages. */
-    std::string icp_origin_topic{"/localization/icp_origin"};
     /**
      * Ext-nav sticky Mahalanobis n-sigma on consecutive raw pose Δ.
      * Fail → retune sticky to EKF and drop that sample. Default 5.
@@ -72,6 +71,8 @@ public:
   };
 
   using OdomCallback = std::function<void (const nav_msgs::msg::Odometry &)>;
+  /** The filter's position as latitude/longitude, every IMU tick, only with fuse_gps. */
+  using FusedGpsCallback = std::function<void (const sensor_msgs::msg::NavSatFix &)>;
 
   explicit EkfRunner(rclcpp::Logger logger);
   ~EkfRunner();
@@ -79,7 +80,8 @@ public:
   EkfRunner(const EkfRunner &) = delete;
   EkfRunner & operator=(const EkfRunner &) = delete;
 
-  void start(FcuBus & bus, const Config & config, OdomCallback odom_cb);
+  void start(
+    FcuBus & bus, const Config & config, OdomCallback odom_cb, FusedGpsCallback gps_cb = {});
   void stop();
 
   /**
@@ -94,6 +96,7 @@ private:
   rclcpp::Logger logger_;
   Config cfg_;
   OdomCallback odom_cb_;
+  FusedGpsCallback gps_cb_;
   ImuPacedWorker worker_;
 };
 

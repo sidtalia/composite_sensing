@@ -4,12 +4,12 @@
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
 
+#include "composite_sensing/traversable.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
-#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -114,21 +114,9 @@ void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
     throw std::runtime_error("MushrPfGeneralBackend: mushr_range_res_m and max_ray_range_m must be > 0");
   }
   map_ = VulkanMeshRaycaster::create(cfg_.map_file);
-  // <map stem>.traversable: one byte per triangle (1 = the robot can stand on it), written by the map
-  // export (hound_mujoco unsplat_allen/eval/scene_to_pf.py: building floors + ground no solid part covers).
-  traversable_.clear();
-  const std::string tpath = cfg_.map_file.substr(0, cfg_.map_file.find_last_of('.')) + ".traversable";
-  if (std::ifstream tf{tpath, std::ios::binary}) {
-    traversable_.assign(std::istreambuf_iterator<char>(tf), {});
-    if (traversable_.size() != map_->triangle_count()) {
-      throw std::runtime_error(
-        "MushrPfGeneralBackend: " + tpath + " has " + std::to_string(traversable_.size()) + " entries, map has " +
-        std::to_string(map_->triangle_count()) + " triangles");
-    }
-    std::fprintf(stderr, "[mesh_pf] traversable labels: %s\n", tpath.c_str());
-  }
+  traversable_ = load_traversable(cfg_.map_file, map_->triangle_count());
   build_table();
-  permissible_.clear();
+  compute_permissible();
   regions_.clear();
   initialized_ = false;
   tracking_ = false;
@@ -140,85 +128,27 @@ void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
 
 void MushrPfGeneralBackend::compute_permissible()
 {
-  // mushr: permissible = free cells of the occupancy map. Here: down-cast a grid over init_bb and keep every surface
-  // down each column (every floor, up to kMaxLevels): a hit is a drivable cell when it faces up within
-  // mushr_init_max_slope_deg, has init_clearance_m of free space up to the surface above it (hit normals face the ray,
-  // so a slab underside looks up-facing too: the slab above it fails the clearance), and its triangle is traversable
-  // (roofs, block bottoms, vegetation are not). Row-major (y outer, x inner) like np.where on the map.
+  // mushr: permissible = free cells of the occupancy map. Here: the surfaces of every floor in init_bb with room
+  // for the robot, on traversable triangles. Row-major (y outer, x inner) like np.where on the map.
   permissible_.clear();
-  const auto & bb = cfg_.init_bb;
   const double g = std::max(1e-3, cfg_.mushr.init_grid_m);
-  const size_t nx = static_cast<size_t>(std::floor((bb[3] - bb[0]) / g)) + 1;
-  const size_t ny = static_cast<size_t>(std::floor((bb[4] - bb[1]) / g)) + 1;
-  const float ztop = static_cast<float>(bb[5]);
-  const float depth = static_cast<float>(bb[5] - bb[2]);
-  const double min_nz = std::cos(cfg_.mushr.init_max_slope_deg * kPi / 180.0);
-  constexpr int kMaxLevels = 32;
-  constexpr float kStep = 0.02f;
-  const size_t chunk = 1u << 18;
-  const size_t total = nx * ny;
-  std::vector<Ray> rays;
-  std::vector<HitPlane> hits;
-  std::vector<float> z_above;  // z of the last surface hit in each active column
   size_t below = 0;
-  rays.reserve(chunk);
-  for (size_t done = 0; done < total; done += chunk) {
-    const size_t n0 = std::min(chunk, total - done);
-    rays.resize(n0);
-    z_above.assign(n0, ztop);
-    for (size_t k = 0; k < n0; ++k) {
-      const size_t i = done + k;
-      Ray & r = rays[k];
-      r.ox = static_cast<float>(bb[0] + g * static_cast<double>(i % nx));
-      r.oy = static_cast<float>(bb[1] + g * static_cast<double>(i / nx));
-      r.oz = ztop;
-      r.tmin = 0.0f;
-      r.dx = 0.0f;
-      r.dy = 0.0f;
-      r.dz = -1.0f;
-      r.tmax = depth;
-    }
-    for (int level = 0; level < kMaxLevels && !rays.empty(); ++level) {
-      const size_t n = rays.size();
-      hits.resize(n);
-      map_->batchIntersectPlane(rays.data(), hits.data(), n);
-      size_t m = 0;
-      for (size_t k = 0; k < n; ++k) {
-        const HitPlane & h = hits[k];
-        if (!h.hit) {
-          continue;
-        }
-        const float zh = rays[k].oz - h.t;
-        const bool clear = level == 0 || (z_above[k] - zh) >= static_cast<float>(cfg_.mushr.init_clearance_m);
-        const bool trav = traversable_.empty() || traversable_[h.prim];
-        if (h.nz >= min_nz && clear && trav) {
-          const Eigen::Vector3d nrm(h.nx, h.ny, h.nz);
-          Cell c;
-          c.p = Eigen::Vector3d(rays[k].ox, rays[k].oy, zh) + cfg_.mushr.base_height_m * nrm;
-          c.tilt = Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d::UnitZ(), nrm);
-          permissible_.push_back(c);
-          below += level > 0;
-        }
-        const float left = rays[k].tmax - h.t - kStep;
-        if (left <= 0.0f) {
-          continue;
-        }
-        rays[m] = rays[k];
-        rays[m].oz = zh - kStep;
-        rays[m].tmax = left;
-        z_above[m] = zh;
-        ++m;
-      }
-      rays.resize(m);
-      z_above.resize(m);
+  for (const auto & s : surface_cells(*map_, cfg_.init_bb, g, cfg_.mushr.init_max_slope_deg, cfg_.mushr.init_clearance_m)) {
+    if (traversable_[s.prim]) {
+      permissible_.push_back(
+        {s.p + cfg_.mushr.base_height_m * s.n, Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d::UnitZ(), s.n)});
+      below += s.covered;
     }
   }
   if (below > 0) {
     std::fprintf(stderr, "[mesh_pf] mushr PF: %zu of the drivable cells lie below another surface\n", below);
   }
   std::fprintf(
-    stderr, "[mesh_pf] mushr PF: %zu drivable cells of %zu (grid %.2f m, init_bb)\n",
-    permissible_.size(), total, g);
+    stderr, "[mesh_pf] mushr PF: %zu drivable cells (grid %.2f m, init_bb)\n",
+    permissible_.size(), g);
+  if (permissible_.empty()) {  // a global start would put every particle at the map origin
+    throw std::runtime_error("no drivable surface inside init_bb");
+  }
 }
 
 void MushrPfGeneralBackend::place_on_cells(const std::vector<Cell> & cells, size_t n)
@@ -253,9 +183,6 @@ void MushrPfGeneralBackend::place_on_cells(const std::vector<Cell> & cells, size
 void MushrPfGeneralBackend::global_init()
 {
   std::lock_guard<std::mutex> lock(mu_);
-  if (permissible_.empty()) {
-    compute_permissible();
-  }
   place_on_cells(permissible_, static_cast<size_t>(std::max(1, cfg_.num_particles)));
   initialized_ = true;
   anneal_t_s_ = 0.0;
@@ -633,9 +560,6 @@ void MushrPfGeneralBackend::start_regional()
 {
   // mushr global_localization(): permissible cells split into regions by y; each region gets all particles for
   // mushr_regional_rounds scans, the best N / regions are kept, then the survivors are concatenated.
-  if (permissible_.empty()) {
-    compute_permissible();
-  }
   std::vector<Cell> sorted = permissible_;
   std::stable_sort(sorted.begin(), sorted.end(), [](const Cell & a, const Cell & b) { return a.p.y() < b.p.y(); });
   const size_t R = static_cast<size_t>(std::max(1, cfg_.mushr.regions));

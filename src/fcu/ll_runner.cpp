@@ -4,6 +4,8 @@
 
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
+#include <rclcpp/clock.hpp>
+#include <rclcpp/logging.hpp>
 
 namespace composite_sensing::fcu
 {
@@ -11,7 +13,6 @@ namespace composite_sensing::fcu
 LlRunner::LlRunner(rclcpp::Logger logger)
 : logger_(logger)
 {
-  (void)logger_;
 }
 
 LlRunner::~LlRunner()
@@ -40,33 +41,50 @@ void LlRunner::stop()
 void LlRunner::loop(FcuBus & bus, std::atomic<bool> & running)
 {
   uint64_t last_seq = 0;
+  uint64_t rc_seq = 0;
+  uint64_t state_seq = 0;
+  uint64_t vesc_seq = 0;
   ImuSample imu;
   while (running.load(std::memory_order_relaxed)) {
-    if (!bus.imu.wait_new(last_seq, imu, running)) {
+    const bool have_imu = bus.imu.wait_new_for(last_seq, imu, running, kImuTimeout);
+    if (!running.load(std::memory_order_relaxed)) {
       break;
     }
     if (controller_ == nullptr) {
       continue;
     }
 
+    // Only new samples, so that the controller can tell a silent input from a steady one.
+    uint64_t seq = 0;
     RcSample rc;
-    if (bus.rc.copy_latest(rc) && rc.nchan > 0) {
+    if (bus.rc.copy_latest(rc, &seq) && seq != rc_seq && rc.nchan > 0) {
+      rc_seq = seq;
       controller_->update_rc(rc);
     }
     FcuStateSample st;
-    if (bus.state.copy_latest(st)) {
+    if (bus.state.copy_latest(st, &seq) && seq != state_seq) {
+      state_seq = seq;
       controller_->update_mode(st);
     }
     VescSample vesc;
-    if (bus.vesc.copy_latest(vesc)) {
+    if (bus.vesc.copy_latest(vesc, &seq) && seq != vesc_seq) {
+      vesc_seq = seq;
       controller_->update_vesc(vesc);
     }
 
-    const LlStatus status = controller_->tick_imu(imu);
+    const LlStatus status = have_imu ? controller_->tick_imu(imu) : controller_->tick_no_imu();
+    if (status.hold != was_held_) {
+      was_held_ = status.hold;
+      if (status.hold) {
+        RCLCPP_ERROR(logger_, "HOLD: %s", status.hold_reason.c_str());
+      } else {
+        RCLCPP_WARN(logger_, "hold ended");
+      }
+    }
 
     // Pack BeamNG 17-vector for planning/control (synced to this IMU tick).
     EkfNavSample nav;
-    if (bus.ekf_nav.copy_latest(nav)) {
+    if (have_imu && bus.ekf_nav.copy_latest(nav)) {
       ControlStateSample cs;
       cs.stamp = imu.stamp;
       cs.x[0] = nav.pos_enu[0];
@@ -99,12 +117,17 @@ void LlRunner::loop(FcuBus & bus, std::atomic<bool> & running)
 
     if (diag_cb_) {
       diagnostic_msgs::msg::DiagnosticArray dia;
+      dia.header.stamp = rclcpp::Clock(RCL_ROS_TIME).now();
       diagnostic_msgs::msg::DiagnosticStatus st_msg;
       st_msg.name = "LL_control";
       st_msg.level = status.intervention ?
         diagnostic_msgs::msg::DiagnosticStatus::WARN :
         diagnostic_msgs::msg::DiagnosticStatus::OK;
       st_msg.message = status.intervention ? "intervention" : "ok";
+      if (status.hold) {
+        st_msg.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+        st_msg.message = "hold: " + status.hold_reason;
+      }
       for (const auto & kv : status.diagnostics) {
         diagnostic_msgs::msg::KeyValue entry;
         entry.key = kv.first;
@@ -114,6 +137,9 @@ void LlRunner::loop(FcuBus & bus, std::atomic<bool> & running)
       dia.status.push_back(st_msg);
       diag_cb_(dia);
     }
+  }
+  if (controller_ != nullptr) {
+    controller_->tick_no_imu();  // shutting down: leave neutral behind, not the last command
   }
 }
 

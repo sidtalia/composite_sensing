@@ -318,17 +318,17 @@ static int check_reboot()
   const auto yard = make_yard(7);
   const auto other = make_yard(8);
   // F: truth -> this session's world, tilted as FAST-LIO's is. Negative radius: backwards, turned by 2 rad.
-  // gps: 0 none, 1 frozen, 2 good.
+  enum Gps {kNoGps, kFrozenGps, kGoodGps, kFarGps};
   const auto drive = [&](
     const std::vector<Eigen::Vector3f> & world, const Eigen::Isometry3d & F, double start,
-    double radius, int n, int gps)
+    double radius, int n, Gps gps, const std::string & map_dir, double map_radius)
     {
       std::mt19937 rng(5);
       std::normal_distribution<double> noise(0.0, 0.2);
       std::atomic<int> n_cb{0};
       composite_sensing::LioSlam slam(
         Eigen::Isometry3d::Identity(),
-        [&](const std::vector<composite_sensing::SlamPose> &) {++n_cb;}, dir.string());
+        [&](const std::vector<composite_sensing::SlamPose> &) {++n_cb;}, map_dir, map_radius);
       Eigen::Isometry3d prev = Eigen::Isometry3d::Identity();
       for (int k = 0; k < n; ++k) {
         const double a = start + 1.05 * k / radius;
@@ -347,11 +347,11 @@ static int check_reboot()
         scan.odom.gravity = F.linear() * Eigen::Vector3d(0.0, 0.0, -9.81);
         scan.T_prev_kf = k > 0 ? prev.inverse() * scan.odom.T_map_imu : prev;
         prev = scan.odom.T_map_imu;
-        if (gps > 0) {  // east/north = truth turned by 0.7 rad
-          const Eigen::Vector3d e = gps == 1 ? Eigen::Vector3d::Zero() :
+        if (gps != kNoGps) {  // east/north = truth turned by 0.7 rad
+          const Eigen::Vector3d e = gps == kFrozenGps ? Eigen::Vector3d::Zero() :
             Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitZ()) * truth.translation();
           slam.push_gps(
-            {scan.odom.stamp_ns, 47.65 + (e.y() + noise(rng)) / 111180.0,
+            {scan.odom.stamp_ns, (gps == kFarGps ? 47.70 : 47.65) + (e.y() + noise(rng)) / 111180.0,
               -122.3 + (e.x() + noise(rng)) / 75130.0, 40.0, 0.7, true});
         }
         slam.push(scan);
@@ -362,7 +362,8 @@ static int check_reboot()
       std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the save after the last one
       return slam.status();
     };
-  const auto files = [&] {return std::distance(fs::directory_iterator(dir), {});};
+  const fs::path index = dir / "map.index";
+  const auto index_size = [&] {return fs::exists(index) ? static_cast<long>(fs::file_size(index)) : 0L;};
   Eigen::Isometry3d Fa = Eigen::Isometry3d::Identity();
   Fa.linear() = (Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitX()) *
     Eigen::AngleAxisd(0.5, Eigen::Vector3d::UnitZ())).toRotationMatrix();
@@ -370,38 +371,56 @@ static int check_reboot()
   Fb.linear() = (Eigen::AngleAxisd(-0.3, Eigen::Vector3d::UnitY()) *
     Eigen::AngleAxisd(2.5, Eigen::Vector3d::UnitZ())).toRotationMatrix();
   Fb.translation() = Eigen::Vector3d(40.0, -7.0, 2.0);
+  int bad = 0;
+  const auto expect = [&bad](bool ok, const char * what, const LioSlamStatus & s, long size) {
+      if (!ok) {
+        std::fprintf(
+          stderr, "fast-lio reboot, %s: locate '%s' save '%s' error '%s' loaded=%d index=%ld B\n", what,
+          s.locate.c_str(), s.save.c_str(), s.error.c_str(), s.loaded_keyframes, size);
+        ++bad;
+      }
+    };
 
-  const LioSlamStatus frozen = drive(yard, Fa, 0.0, 12.0, 25, 1);
-  const auto n_frozen = files();
-  const LioSlamStatus saved = drive(yard, Fa, 0.0, 12.0, 75, 2);
-  const auto n_saved = files();
-  const LioSlamStatus lost = drive(other, Fb, 2.0, -11.0, 25, 0);
-  const LioSlamStatus found = drive(yard, Fb, 2.0, -11.0, 25, 0);
-  const auto n_found = files();
+  // One lap with an 8 m radius: the keyframes behind leave memory, the first ones come back at the end.
+  const LioSlamStatus paged = drive(yard, Fa, 0.0, 12.0, 75, kNoGps, "", 8.0);
+  expect(paged.loaded_keyframes > 14 && paged.loaded_keyframes < 30, "paging", paged, 0);
+  const LioSlamStatus frozen = drive(yard, Fa, 0.0, 12.0, 25, kFrozenGps, dir.string(), 100.0);
+  expect(frozen.locate == "no map" && index_size() == 0, "frozen gps", frozen, index_size());
+  const LioSlamStatus saved = drive(yard, Fa, 0.0, 12.0, 75, kGoodGps, dir.string(), 100.0);
+  const long one = index_size();
   const double geo_err = Eigen::AngleAxisd(
     saved.geo.T_enu_map.linear() * Fa.linear() *
     Eigen::AngleAxisd(-0.7, Eigen::Vector3d::UnitZ())).angle();
-  const Eigen::Isometry3d E = (Fb * Fa.inverse()).inverse() * found.T_map_old;
-  const double e_t = (E * Fa.translation() - Fa.translation()).norm();
-  const double e_r = Eigen::AngleAxisd(E.linear()).angle();
-  for (const auto & f : fs::directory_iterator(dir)) {
-    fs::resize_file(f, fs::file_size(f) / 2);
-  }
-  const LioSlamStatus broken = drive(yard, Fb, 2.0, -11.0, 5, 0);
+  expect(one > 75 * 232 && geo_err < 0.05, "saving", saved, one);
+  const LioSlamStatus no_gps = drive(yard, Fb, 2.0, -11.0, 3, kNoGps, dir.string(), 100.0);
+  expect(no_gps.locate == "waiting for GPS" && index_size() == one, "no gps", no_gps, index_size());
+  const LioSlamStatus lost = drive(other, Fb, 2.0, -11.0, 25, kGoodGps, dir.string(), 100.0);
+  expect(lost.locate == "searching" && index_size() == one, "wrong yard", lost, index_size());
+  // 5 km away: nothing to load, and its own map in the same file.
+  const LioSlamStatus far = drive(other, Fb, 0.0, 12.0, 75, kFarGps, dir.string(), 100.0);
+  const long two = index_size();
+  expect(far.locate == "no map here" && two > one + 75 * 232, "far away", far, two);
+  const LioSlamStatus found = drive(yard, Fb, 2.0, -11.0, 25, kGoodGps, dir.string(), 100.0);
+  // The saved map's frame is east/north/up, so go through the fit that was saved with it.
+  const Eigen::Isometry3d want = Fb * Fa.inverse() * saved.geo.T_enu_map.inverse();
+  const double e_t = (found.T_map_old.translation() - want.translation()).norm();
+  const double e_r = Eigen::AngleAxisd(want.linear().transpose() * found.T_map_old.linear()).angle();
+  expect(
+    found.locate == "located" && found.map_keyframes == 150 && found.loaded_keyframes <= 100 &&
+    e_t < 0.3 && e_r < 0.03, "found", found, index_size());
+  fs::resize_file(index, fs::file_size(index) / 2);
+  const long half = index_size();
+  const LioSlamStatus broken = drive(yard, Fb, 2.0, -11.0, 25, kGoodGps, dir.string(), 100.0);
+  expect(
+    broken.locate == "no map" && index_size() == half && broken.save.rfind("not saved", 0) == 0,
+    "damaged file", broken, index_size());
   fs::remove_all(dir);
-  if (frozen.locate != "no map" || n_frozen != 0 || n_saved != 1 || geo_err > 0.05 ||
-    lost.locate != "searching" || found.locate != "located" || n_found != 1 || e_t > 0.3 ||
-    e_r > 0.03 || broken.locate != "no map")
-  {
+  if (bad > 0) {
     std::fprintf(
-      stderr, "fast-lio reboot: frozen gps '%s' files=%ld; saved '%s' files=%ld heading err=%.3f; "
-      "other yard '%s'; reboot '%s' files=%ld err=%.3f m %.3f rad; broken '%s'\n",
-      frozen.save.c_str(), static_cast<long>(n_frozen), saved.save.c_str(),
-      static_cast<long>(n_saved), geo_err, lost.locate.c_str(), found.locate.c_str(),
-      static_cast<long>(n_found), e_t, e_r, broken.locate.c_str());
-    return 1;
+      stderr, "fast-lio reboot: heading err=%.3f, position in the old map off by %.3f m %.3f rad\n",
+      geo_err, e_t, e_r);
   }
-  return 0;
+  return bad > 0;
 }
 
 // Drive 1 m/s down a room. Halfway, move the whole map: the smooth pose must carry on along the
@@ -475,6 +494,67 @@ static int check_correct()
     std::fprintf(
       stderr, "fast-lio correct: keyframes=%zu scans=%d smooth err=%.3f map err=%.4f\n",
       kf.size(), n_after, err, err_map);
+    return 1;
+  }
+  return 0;
+}
+
+// A parked robot in a room loses the lidar cable for a while. Short: carries on. Long: every pose after it is
+// marked invalid, because nothing measured the motion in between. And no queue grows while one input is missing.
+static int check_dropout()
+{
+  const auto lidar_scan = [](int64_t beg) {
+      composite_sensing::LidarFrame cloud;
+      cloud.timestamp_ns = beg;
+      for (float a = -6.f; a <= 6.f; a += 0.3f) {
+        for (float b = -4.f; b <= 4.f; b += 0.3f) {
+          for (const auto & p : {Eigen::Vector3f(a, b, -1.f), Eigen::Vector3f(a, -4.f, 0.4f * b),
+              Eigen::Vector3f(-6.f, b, 0.2f * a)})
+          {
+            composite_sensing::LidarPoint q;
+            q.x = p.x();
+            q.y = p.y();
+            q.z = p.z();
+            q.time_offset_s = 0.09f;
+            cloud.points.push_back(q);
+          }
+        }
+      }
+      return cloud;
+    };
+  int valid[2] = {0, 0};
+  int invalid[2] = {0, 0};
+  for (int long_gap = 0; long_gap < 2; ++long_gap) {
+    composite_sensing::FastLioOdometry lio{composite_sensing::FastLioConfig{}};
+    for (int s = 0; s < 50; ++s) {
+      if (s >= 20 && s < (long_gap ? 35 : 25)) {
+        continue;
+      }
+      const int64_t beg = 1000000000LL + s * 100000000LL;
+      std::vector<composite_sensing::LidarImuSample> imu(20);
+      for (int i = 0; i < 20; ++i) {
+        imu[static_cast<size_t>(i)].timestamp_ns = beg + i * 5000000LL;
+        imu[static_cast<size_t>(i)].az = 9.81f;
+      }
+      auto out = lio.push_imu(imu);
+      for (auto & o : lio.push_cloud(lidar_scan(beg))) {
+        out.push_back(std::move(o));
+      }
+      for (const auto & o : out) {
+        if (s > 36) {
+          ++(o.odom.valid ? valid : invalid)[long_gap];
+        }
+      }
+    }
+  }
+  composite_sensing::FastLioOdometry lio{composite_sensing::FastLioConfig{}};
+  for (int s = 0; s < 60; ++s) {
+    lio.push_cloud(lidar_scan(1000000000LL + s * 100000000LL));
+  }
+  if (valid[0] < 10 || invalid[0] > 0 || valid[1] > 0 || invalid[1] < 10 || lio.pending_scans() != 20) {
+    std::fprintf(
+      stderr, "fast-lio dropout: after 0.5 s valid %d invalid %d, after 1.5 s valid %d invalid %d, queue %zu\n",
+      valid[0], invalid[0], valid[1], invalid[1], lio.pending_scans());
     return 1;
   }
   return 0;
@@ -664,6 +744,9 @@ int main()
     return rc;
   }
   if (const int rc = check_loop_closure()) {
+    return rc;
+  }
+  if (const int rc = check_dropout()) {
     return rc;
   }
   if (const int rc = check_reboot()) {
