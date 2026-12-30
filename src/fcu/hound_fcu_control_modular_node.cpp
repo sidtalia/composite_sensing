@@ -54,34 +54,53 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
 {
   declare_params();
 
-  imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("~/imu", rclcpp::SensorDataQoS());
-  mag_pub_ = create_publisher<sensor_msgs::msg::MagneticField>("~/mag", rclcpp::SensorDataQoS());
-  baro_pub_ = create_publisher<sensor_msgs::msg::FluidPressure>("~/baro", rclcpp::SensorDataQoS());
-  gps_pub_ = create_publisher<sensor_msgs::msg::NavSatFix>("~/gps/fix", 10);
-  fused_gps_pub_ = create_publisher<sensor_msgs::msg::NavSatFix>("~/gps/fused", 200);
-  ekf_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(ekf_odom_topic_, 10);
-  ap_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("~/ap/local_odometry", 10);
-  mission_pub_ = create_publisher<nav_msgs::msg::Path>("~/mission/path", 1);
+  imu_pub_ = make_out<sensor_msgs::msg::Imu>(
+    *this, "imu", "~/imu", rclcpp::SensorDataQoS());
+  mag_pub_ = make_out<sensor_msgs::msg::MagneticField>(
+    *this, "mag", "~/mag", rclcpp::SensorDataQoS());
+  baro_pub_ = make_out<sensor_msgs::msg::FluidPressure>(
+    *this, "baro", "~/baro", rclcpp::SensorDataQoS());
+  gps_pub_ = make_out<sensor_msgs::msg::NavSatFix>(
+    *this, "gps", "~/gps/fix", 10);
+  fused_gps_pub_ = make_out<sensor_msgs::msg::NavSatFix>(
+    *this, "gps_fused", "~/gps/fused", 200);
+  ekf_odom_pub_ = make_out<nav_msgs::msg::Odometry>(
+    *this, "odometry", ekf_odom_topic_, 10);
+  ap_odom_pub_ = make_out<nav_msgs::msg::Odometry>(
+    *this, "ap_odometry", "~/ap/local_odometry", 10);
+  mission_pub_ = make_out<nav_msgs::msg::Path>(
+    *this, "mission_path", "~/mission/path", 1);
   {
     rclcpp::QoS gps_mission_qos(1);
     gps_mission_qos.transient_local();
     gps_mission_qos.reliable();
-    mission_gps_pub_ = create_publisher<nav_msgs::msg::Path>(
-      "~/mission/gps", gps_mission_qos);
+    mission_gps_pub_ = make_out<nav_msgs::msg::Path>(
+    *this, "mission_gps", "~/mission/gps", gps_mission_qos);
   }
-  armed_pub_ = create_publisher<std_msgs::msg::Bool>("~/state/armed", 10);
-  rc_pub_ = create_publisher<std_msgs::msg::UInt16MultiArray>("~/rc/in", 10);
-  gps_sats_pub_ = create_publisher<std_msgs::msg::UInt8>("~/gps/satellites", 10);
-  gps_fix_type_pub_ = create_publisher<std_msgs::msg::UInt8>("~/gps/fix_type", 10);
-  gps_h_acc_pub_ = create_publisher<std_msgs::msg::UInt32>("~/gps/h_acc_mm", 10);
-  diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/low_level_diagnostics", 1);
+  armed_pub_ = make_out<std_msgs::msg::Bool>(
+    *this, "armed", "~/state/armed", 10);
+  rc_pub_ = make_out<std_msgs::msg::UInt16MultiArray>(
+    *this, "rc", "~/rc/in", 10);
+  gps_sats_pub_ = make_out<std_msgs::msg::UInt8>(
+    *this, "gps_satellites", "~/gps/satellites", 10);
+  gps_fix_type_pub_ = make_out<std_msgs::msg::UInt8>(
+    *this, "gps_fix_type", "~/gps/fix_type", 10);
+  gps_h_acc_pub_ = make_out<std_msgs::msg::UInt32>(
+    *this, "gps_h_acc", "~/gps/h_acc_mm", 10);
+  diag_pub_ = make_out<diagnostic_msgs::msg::DiagnosticArray>(
+    *this, "diagnostics", "/low_level_diagnostics", 1);
   // BeamNG 17-vector: pos,rpy,vel,A,G,steer,wheelspeed — synced in ll_worker.
-  control_state_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
-    "~/control_state", rclcpp::SensorDataQoS());
+  control_state_pub_ = make_out<std_msgs::msg::Float64MultiArray>(
+    *this, "control_state", "~/control_state", rclcpp::SensorDataQoS());
 
-  vision_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-    vision_odom_topic_, rclcpp::SensorDataQoS(),
+  vision_sub_ = make_in<nav_msgs::msg::Odometry>(
+    *this, "vslam_odometry", vision_odom_topic_, rclcpp::SensorDataQoS(),
     std::bind(&HoundFcuControlModularNode::vision_cb, this, std::placeholders::_1));
+  if (!lio_odom_topic_.empty()) {
+    lio_sub_ = make_in<nav_msgs::msg::Odometry>(
+      *this, "lio_odometry", lio_odom_topic_, rclcpp::SensorDataQoS(),
+      std::bind(&HoundFcuControlModularNode::lio_cb, this, std::placeholders::_1));
+  }
   play_tune_sub_ = create_subscription<std_msgs::msg::String>(
     "~/play_tune", 10,
     std::bind(&HoundFcuControlModularNode::play_tune_cb, this, std::placeholders::_1));
@@ -93,6 +112,7 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
   bridge_cfg.gcs_throttle_hz = gcs_throttle_hz_;
   bridge_cfg.gcs_throttle_msgids = gcs_throttle_msgids_;
   bridge_cfg.send_vision_to_fcu = send_vision_to_fcu_;
+  bridge_cfg.publish_raw = publish_raw_;
   bridge_cfg.fcu_params = fcu_params_;
   bridge_cfg.system_id = system_id_;
   bridge_cfg.component_id = component_id_;
@@ -118,9 +138,7 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
     ekf_cfg.vslam_pos_delay_ms = vslam_pos_delay_ms_;
     ekf_cfg.vslam_vel_delay_ms = vslam_vel_delay_ms_;
     ekf_cfg.vslam_yaw_delay_ms = vslam_yaw_delay_ms_;
-    ekf_cfg.icp_pos_delay_ms = icp_pos_delay_ms_;
-    ekf_cfg.icp_vel_delay_ms = icp_vel_delay_ms_;
-    ekf_cfg.icp_yaw_delay_ms = icp_yaw_delay_ms_;
+    ekf_cfg.fuse_lio = !lio_odom_topic_.empty();
     ekf_cfg.baro_delay_ms = baro_delay_ms_;
     ekf_cfg.mag_delay_ms = mag_delay_ms_;
     ekf_cfg.baro_sigma_m = static_cast<float>(baro_sigma_m_);
@@ -139,7 +157,7 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
     ekf_cfg.ekf_cpu = ekf_cpu_;
 
     if (publish_ekf_tf_) {
-      tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+      tf_broadcaster_ = std::make_unique<TfOut>(*this, false);
     }
     ekf_runner_ = std::make_unique<EkfRunner>(get_logger());
     ekf_runner_->start(
@@ -177,8 +195,8 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
   }
 
   if (vesc_enabled_) {
-    vesc_pub_ = create_publisher<vesc_msgs::msg::VescStateStamped>(
-      "/sensors/core", rclcpp::SensorDataQoS());
+    vesc_pub_ = make_out<vesc_msgs::msg::VescStateStamped>(
+    *this, "vesc", "/sensors/core", rclcpp::SensorDataQoS());
     VescRunner::Config vesc_cfg;
     vesc_cfg.port = vesc_port_;
     vesc_cfg.telemetry_hz = vesc_telemetry_hz_;
@@ -187,8 +205,8 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
   }
 
   if (ntrip_enabled_) {
-    rtcm_pub_ = create_publisher<std_msgs::msg::UInt8MultiArray>(
-      ntrip_rtcm_topic_, rclcpp::SensorDataQoS());
+    rtcm_pub_ = make_out<std_msgs::msg::UInt8MultiArray>(
+    *this, "rtcm", ntrip_rtcm_topic_, rclcpp::SensorDataQoS());
     ntrip_runner_ = std::make_unique<NtripRunner>(get_logger());
     ntrip_runner_->start(bus_, ntrip_cfg_);
   }
@@ -216,13 +234,14 @@ HoundFcuControlModularNode::HoundFcuControlModularNode(const rclcpp::NodeOptions
   RCLCPP_INFO(
     get_logger(),
     "hound_fcu_control (modular) up: fcu=%s gcs=%s ekf=%d ll=%d controller=%s "
-    "vesc=%d ntrip=%d ros_hz=%.1f aux_hz=%.1f align=%s ekf_odom_hz=%d tf=%s→%s",
+    "vesc=%d ntrip=%d ros_hz=%.1f aux_hz=%.1f align=%s ekf_pose=%s ekf_odom_hz=%d tf=%s→%s",
     fcu_url_.c_str(), gcs_url_.empty() ? "(none)" : gcs_url_.c_str(),
     static_cast<int>(enable_ekf_), static_cast<int>(enable_ll_),
     ll_controller_name_.c_str(), static_cast<int>(vesc_enabled_),
     static_cast<int>(ntrip_enabled_),
     ros_publish_hz_, aux_publish_hz_,
-    ext_nav_align_.c_str(), ekf_odom_hz_,
+    ext_nav_align_.c_str(),
+    lio_odom_topic_.empty() ? vision_odom_topic_.c_str() : lio_odom_topic_.c_str(), ekf_odom_hz_,
     publish_ekf_tf_ ? ekf_odom_frame_.c_str() : "(off)",
     publish_ekf_tf_ ? ekf_base_frame_.c_str() : "");
 }
@@ -286,6 +305,12 @@ void HoundFcuControlModularNode::declare_params()
   gcs_throttle_msgids_ = declare_parameter<std::vector<int64_t>>(
     "gcs_throttle_msgids", {26, 30, 31, 32, 33, 65});
   send_vision_to_fcu_ = declare_parameter<bool>("send_vision_to_fcu", true);
+  // Every MAVLink packet from the FCU on the dora output "mavlink", for recording.
+  publish_raw_ = declare_parameter<bool>("publish_raw", false);
+  if (publish_raw_ && !started_by_dora()) {
+    RCLCPP_WARN(get_logger(), "publish_raw works only inside a dora dataflow: no raw MAVLink");
+    publish_raw_ = false;
+  }
   enable_ekf_ = declare_parameter<bool>("enable_ekf", true);
   enable_ll_ = declare_parameter<bool>("enable_ll", true);
   enable_baro_ = declare_parameter<bool>("enable_baro", true);
@@ -328,12 +353,6 @@ void HoundFcuControlModularNode::declare_params()
     declare_parameter<int64_t>("delays.vslam_vel_ms", 100));
   vslam_yaw_delay_ms_ = static_cast<uint32_t>(
     declare_parameter<int64_t>("delays.vslam_yaw_ms", 100));
-  icp_pos_delay_ms_ = static_cast<uint32_t>(
-    declare_parameter<int64_t>("delays.icp_pos_ms", 80));
-  icp_vel_delay_ms_ = static_cast<uint32_t>(
-    declare_parameter<int64_t>("delays.icp_vel_ms", 80));
-  icp_yaw_delay_ms_ = static_cast<uint32_t>(
-    declare_parameter<int64_t>("delays.icp_yaw_ms", 80));
   baro_delay_ms_ = static_cast<uint32_t>(
     declare_parameter<int64_t>("delays.baro_ms", 50));
   mag_delay_ms_ = static_cast<uint32_t>(
@@ -349,6 +368,8 @@ void HoundFcuControlModularNode::declare_params()
     "ext_nav_sticky_gate_nsigma", 5.0);
   vision_odom_topic_ = declare_parameter<std::string>(
     "vision_odom_topic", "/visual_slam/tracking/odometry");
+  // The EKF's pose source. Empty (no lidar): the pose comes from vision_odom_topic instead.
+  lio_odom_topic_ = declare_parameter<std::string>("lio_odom_topic", "/lidar_inertial/odom");
   ekf_odom_topic_ = declare_parameter<std::string>("ekf_odom_topic", "ekf/odometry");
   ekf_reset_topic_ = declare_parameter<std::string>("ekf_reset_topic", "~/ekf_reset");
   publish_ekf_tf_ = declare_parameter<bool>("publish_ekf_tf", true);
@@ -392,6 +413,42 @@ void HoundFcuControlModularNode::declare_params()
   fcu_params_["SR0_RAW_SENS"] = static_cast<double>(sr0_raw);
 }
 
+namespace
+{
+ExtNavSample nav_sample(const nav_msgs::msg::Odometry & msg)
+{
+  ExtNavSample s;
+  s.stamp = msg.header.stamp;
+  const auto & p = msg.pose.pose.position;
+  const auto & q = msg.pose.pose.orientation;
+  const auto & v = msg.twist.twist.linear;
+  s.pos_enu[0] = static_cast<float>(p.x);
+  s.pos_enu[1] = static_cast<float>(p.y);
+  s.pos_enu[2] = static_cast<float>(p.z);
+  s.vel_body[0] = static_cast<float>(v.x);
+  s.vel_body[1] = static_cast<float>(v.y);
+  s.vel_body[2] = static_cast<float>(v.z);
+  s.quat_wxyz[0] = static_cast<float>(q.w);
+  s.quat_wxyz[1] = static_cast<float>(q.x);
+  s.quat_wxyz[2] = static_cast<float>(q.y);
+  s.quat_wxyz[3] = static_cast<float>(q.z);
+  return s;
+}
+}  // namespace
+
+void HoundFcuControlModularNode::lio_cb(const nav_msgs::msg::Odometry::SharedPtr msg)
+{
+  ExtNavSample s = nav_sample(*msg);
+  s.pos_sigma_m = static_cast<float>(std::sqrt(msg->pose.covariance[0]));
+  s.yaw_sigma_rad = static_cast<float>(std::sqrt(msg->pose.covariance[35]));
+  if (!(s.pos_sigma_m > 0.0f && s.yaw_sigma_rad > 0.0f)) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000, "%s has no pose covariance: not used", lio_odom_topic_.c_str());
+    return;
+  }
+  bus_.lio.write(s);
+}
+
 void HoundFcuControlModularNode::vision_cb(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
   const int64_t stamp_ns = static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
@@ -401,19 +458,15 @@ void HoundFcuControlModularNode::vision_cb(const nav_msgs::msg::Odometry::Shared
   }
   last_ext_nav_stamp_ns_ = stamp_ns;
 
-  ExtNavSample s;
-  s.stamp = msg->header.stamp;
-  s.pos_enu[0] = static_cast<float>(msg->pose.pose.position.x);
-  s.pos_enu[1] = static_cast<float>(msg->pose.pose.position.y);
-  s.pos_enu[2] = static_cast<float>(msg->pose.pose.position.z);
-  s.vel_enu[0] = static_cast<float>(msg->twist.twist.linear.x);
-  s.vel_enu[1] = static_cast<float>(msg->twist.twist.linear.y);
-  s.vel_enu[2] = static_cast<float>(msg->twist.twist.linear.z);
-  s.has_vel = true;
-  s.quat_wxyz[0] = static_cast<float>(msg->pose.pose.orientation.w);
-  s.quat_wxyz[1] = static_cast<float>(msg->pose.pose.orientation.x);
-  s.quat_wxyz[2] = static_cast<float>(msg->pose.pose.orientation.y);
-  s.quat_wxyz[3] = static_cast<float>(msg->pose.pose.orientation.z);
+  ExtNavSample s = nav_sample(*msg);
+  const auto & c = msg->twist.covariance;
+  if (c[0] > 0.0) {
+    s.has_vel = true;
+    s.vel_sigma_mps = static_cast<float>(vslam_vel_sigma(std::sqrt(0.5 * (c[0] + c[7]))));
+  } else {
+    // No covariance: recorded data, or the first frame after a loss, which has no velocity yet (exact zeros).
+    s.has_vel = s.vel_body[0] != 0.0f || s.vel_body[1] != 0.0f || s.vel_body[2] != 0.0f;
+  }
   bus_.ext_nav.write(s);
   bridge_->send_vision(s);
 }

@@ -53,10 +53,9 @@ public:
       const std::string & name = names[i];
       Cam & cam = cams_[i];
       cam.name = name;
-      cam.image_pub = create_publisher<sensor_msgs::msg::Image>(
-        "/" + name + "/nn_depth/image_rect_raw", sensor_qos());
-      cam.info_pub = create_publisher<sensor_msgs::msg::CameraInfo>(
-        "/" + name + "/nn_depth/camera_info", sensor_qos());
+      cam.pub = std::make_shared<FrameOut>(
+        *this, "depth_" + name, name, "/" + name + "/nn_depth/image_rect_raw", "/" + name + "/nn_depth/camera_info",
+        sensor_qos());
     }
     RCLCPP_INFO(
       get_logger(),
@@ -88,8 +87,7 @@ private:
     uint64_t published{0};
     double sum_infer_ms{0};
     double sum_age_ms{0};
-    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub;
-    rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr info_pub;
+    FrameOut::Ptr pub;
   };
 
   static int64_t steady_ns()
@@ -221,8 +219,7 @@ private:
     info.k = {result.fx, 0, result.cx, 0, result.fy, result.cy, 0, 0, 1};
     info.r = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     info.p = {result.fx, 0, result.cx, 0, 0, result.fy, result.cy, 0, 0, 0, 1, 0};
-    cam.image_pub->publish(img);
-    cam.info_pub->publish(info);
+    cam.pub->publish(img, info);
     cam.published += 1;
     cam.last_out_ns = steady_ns();
     cam.sum_infer_ms += result.infer_ms;

@@ -10,6 +10,10 @@
 #include <mavlink/v2.0/common/common.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#ifdef HAVE_DORA
+#include "composite_sensing/fcu/fake_fcu.hpp"
+#endif
+
 namespace composite_sensing::fcu
 {
 namespace
@@ -71,11 +75,19 @@ void MavlinkBridge::stop()
 
 mavconn::MAVConnInterface::Ptr MavlinkBridge::open_fcu()
 {
-  return mavconn::MAVConnInterface::open_url(
-    cfg_.fcu_url, cfg_.system_id, cfg_.component_id,
-    [this](const mavlink::mavlink_message_t * msg, mavconn::Framing framing) {
+  const auto received = [this](const mavlink::mavlink_message_t * msg, mavconn::Framing framing) {
       on_fcu_message(msg, framing);
-    });
+    };
+  if (cfg_.fcu_url == "fake") {
+#ifdef HAVE_DORA
+    auto link = std::make_shared<FakeFcu>(cfg_.system_id, cfg_.component_id);
+    link->connect(received, {});
+    return link;
+#else
+    throw std::runtime_error("fcu_url fake needs a build with dora");
+#endif
+  }
+  return mavconn::MAVConnInterface::open_url(cfg_.fcu_url, cfg_.system_id, cfg_.component_id, received);
 }
 
 mavconn::MAVConnInterface::Ptr MavlinkBridge::fcu_link()
@@ -178,6 +190,11 @@ void MavlinkBridge::on_fcu_message(
   if (framing != mavconn::Framing::ok || msg == nullptr || bus_ == nullptr) {
     return;
   }
+#ifdef HAVE_DORA
+  if (cfg_.publish_raw) {
+    DoraIo::get().send("mavlink", dora_encode_mavlink(*msg, now().nanoseconds()));
+  }
+#endif
   maybe_forward_to_gcs(*msg);
   // The link also carries other systems (radio, gimbal, a ground station behind the FCU). Only the
   // autopilot may set the mode, the clock or the sensors here.

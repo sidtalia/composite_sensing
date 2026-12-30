@@ -15,6 +15,7 @@ enum class HoldReason : std::size_t
   kNanCommand,
   kStaleCommand,
   kLidarUnhealthy,
+  kEkfLost,
   // These count whenever the low-level controller drives (semi and auto).
   kNanSensor,
   kStaleImu,
@@ -50,7 +51,7 @@ public:
   static const char * name(HoldReason r)
   {
     static constexpr const char * kNames[] = {
-      "nan_command", "stale_command", "lidar_unhealthy", "nan_sensor", "stale_imu", "stale_rc",
+      "nan_command", "stale_command", "lidar_unhealthy", "ekf_lost", "nan_sensor", "stale_imu", "stale_rc",
       "no_fcu", "no_vesc"};
     static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<std::size_t>(HoldReason::kCount));
     return kNames[static_cast<std::size_t>(r)];

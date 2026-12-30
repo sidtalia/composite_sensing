@@ -31,6 +31,7 @@ public:
   virtual void update_rc(const RcSample & rc) {(void)rc;}
   virtual void update_mode(const FcuStateSample & state) {(void)state;}
   virtual void update_vesc(const VescSample & vesc) {(void)vesc;}
+  virtual void update_ekf_lost(bool lost) {(void)lost;}
   /**
    * Measured plant feedback for control_state packing.
    * @return false if not yet valid (e.g. no VESC).

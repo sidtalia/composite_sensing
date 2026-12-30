@@ -15,7 +15,7 @@ Every node publishes its components on `/composite_sensing/health` (`DiagnosticA
 
 ## Hold mode (Ackermann low-level controller)
 
-The car gets neutral commands and ArduPilot is put in HOLD while a reason is set: `nan_command`, `stale_command`, `lidar_unhealthy` (these three in auto only), `nan_sensor`, `stale_imu`, `stale_rc`, `no_fcu`, `no_vesc`. The reasons and the time are on `/low_level_diagnostics`.
+The car gets neutral commands and ArduPilot is put in HOLD while a reason is set: `nan_command`, `stale_command`, `lidar_unhealthy`, `ekf_lost` (these four in auto only), `nan_sensor`, `stale_imu`, `stale_rc`, `no_fcu`, `no_vesc`. The reasons and the time are on `/low_level_diagnostics`.
 
 | Parameter | Default | |
 |---|---|---|
@@ -121,6 +121,18 @@ ros2 run composite_sensing stereo_composite_modular_node --ros-args \
 ros2 run composite_sensing lidar_mesh_composite_node --ros-args \
   -p lidar_ip:=192.168.1.138 -p local_ip:=192.168.1.50
 ```
+
+## EKF inputs
+
+`hound_fcu_control_modular_node` takes the pose from FAST-LIO (`lio_odom_topic`) and only the body velocity from cuVSLAM. With `lio_odom_topic: ""` it takes the cuVSLAM pose instead.
+
+The filter starts with the first pose, or at once with `fuse_gps`. It takes the start speed and tilt from that pose message and the heading from the compass, so it can also start or be reset while driving. cuVSLAM velocity counts from the 20th FAST-LIO pose on (2 s).
+
+After 1 s with neither a pose nor a velocity the EKF counts as lost, also when they come back: the car holds in auto until an `ekf_reset` (`ros2 topic pub --once /hound_fcu_control/ekf_reset std_msgs/msg/Empty`). An EKF that has not started counts as lost too.
+
+## dora
+
+The nodes also run in a dora dataflow, with recording of the raw sensor data and replay through the real nodes: [dora/README.md](dora/README.md).
 
 ## mesh_pf
 

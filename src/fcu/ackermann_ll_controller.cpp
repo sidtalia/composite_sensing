@@ -118,6 +118,12 @@ void AckermannLlController::update_lidar_ok()
   lidar_ok_t_ = steady_s();
 }
 
+void AckermannLlController::update_ekf_lost(bool lost)
+{
+  std::lock_guard<std::mutex> lock(mu_);
+  ekf_lost_ = lost;
+}
+
 bool AckermannLlController::update_hold(const ImuSample * imu, double now_s)
 {
   const bool imu_nan = imu != nullptr && !std::isfinite(
@@ -128,6 +134,7 @@ bool AckermannLlController::update_hold(const ImuSample * imu, double now_s)
   hold_.set(
     HoldReason::kLidarUnhealthy,
     p_.lidar_timeout_s > 0.0 && now_s - lidar_ok_t_ > p_.lidar_timeout_s);
+  hold_.set(HoldReason::kEkfLost, ekf_lost_);
   hold_.set(HoldReason::kNanSensor, imu_nan || vesc_nan_);
   hold_.set(HoldReason::kStaleImu, imu == nullptr);
   hold_.set(HoldReason::kStaleRc, now_s - rc_t_ > p_.rc_timeout_s);
@@ -370,17 +377,17 @@ void AckermannLlController::setup_subscriptions(rclcpp::Node & node)
         static_cast<float>(msg->drive.steering_angle),
         static_cast<float>(msg->drive.speed));
     });
-  health_sub_ = node.create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
-    kHealthTopic, 10,
-    [this](const diagnostic_msgs::msg::DiagnosticArray::SharedPtr msg) {
+  health_sub_ = make_in<diagnostic_msgs::msg::DiagnosticArray>(
+    node, "lidar_health", kHealthTopic, 10,
+    [this](std::shared_ptr<diagnostic_msgs::msg::DiagnosticArray> msg) {
       for (const auto & s : msg->status) {
         if (s.name == "lidar" && s.level == s.OK) {
           update_lidar_ok();
         }
       }
     });
-  limits_pub_ = node.create_publisher<ackermann_msgs::msg::AckermannDriveStamped>(
-    "/control_limits", 1);
+  limits_pub_ = make_out<ackermann_msgs::msg::AckermannDriveStamped>(
+    node, "control_limits", "/control_limits", 1);
 }
 
 namespace

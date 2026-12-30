@@ -8,6 +8,8 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include "composite_sensing/io.hpp"
+
 namespace composite_sensing
 {
 
@@ -20,7 +22,7 @@ class HealthPublisher
 public:
   HealthPublisher(rclcpp::Node & node, std::string component, std::function<std::string()> check)
   {
-    pub_ = node.create_publisher<diagnostic_msgs::msg::DiagnosticArray>(kHealthTopic, 10);
+    pub_ = make_out<diagnostic_msgs::msg::DiagnosticArray>(node, "health", kHealthTopic, 10);
     timer_ = node.create_wall_timer(
       std::chrono::milliseconds(500),
       [this, &node, component = std::move(component), check = std::move(check)] {
@@ -45,7 +47,7 @@ public:
   }
 
 private:
-  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_;
+  Out<diagnostic_msgs::msg::DiagnosticArray>::Ptr pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::string last_;
 };

@@ -51,7 +51,7 @@ private:
   void publish_imu();
   void publish_cloud(
     const LidarFrame & cloud,
-    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pub);
+    const Out<sensor_msgs::msg::PointCloud2>::Ptr & pub);
   void publish_temperatures();
   void emit_lio(const std::vector<FastLioScan> & scans);
   void publish_slam_path();
@@ -95,16 +95,16 @@ private:
   Eigen::Isometry3d T_level_lio_{Eigen::Isometry3d::Identity()};  // set at the first pose
 
   std::unique_ptr<LidarDevice> lidar_;
-  std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;
+  std::unique_ptr<TfOut> static_tf_;
 
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr raw_cloud_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr core_temp_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr environment_temp_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr lio_odom_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr slam_path_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr slam_odom_pub_;
+  Out<sensor_msgs::msg::PointCloud2>::Ptr cloud_pub_;
+  Out<sensor_msgs::msg::PointCloud2>::Ptr raw_cloud_pub_;
+  Out<sensor_msgs::msg::Imu>::Ptr imu_pub_;
+  Out<sensor_msgs::msg::Temperature>::Ptr core_temp_pub_;
+  Out<sensor_msgs::msg::Temperature>::Ptr environment_temp_pub_;
+  Out<nav_msgs::msg::Odometry>::Ptr lio_odom_pub_;
+  Out<nav_msgs::msg::Path>::Ptr slam_path_pub_;
+  Out<nav_msgs::msg::Odometry>::Ptr slam_odom_pub_;
   std::unique_ptr<FastLioOdometry> fast_lio_;
 
   std::atomic<bool> running_{false};

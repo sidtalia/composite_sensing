@@ -67,6 +67,7 @@ private:
   void ekf_reset_cb(const std_msgs::msg::Empty::SharedPtr msg);
 
   void vision_cb(const nav_msgs::msg::Odometry::SharedPtr msg);
+  void lio_cb(const nav_msgs::msg::Odometry::SharedPtr msg);
 
   nav_msgs::msg::Path mission_to_path(const std::vector<MissionItem> & items) const;
   /** Global-frame NAV_WAYPOINT items as lat/lon/alt in pose.x/y/z, frame wgs84. */
@@ -81,6 +82,7 @@ private:
   std::vector<int64_t> gcs_throttle_msgids_;
   std::map<std::string, double> fcu_params_;
   bool send_vision_to_fcu_{true};
+  bool publish_raw_{false};
   bool enable_ekf_{true};
   bool enable_ll_{true};
   bool enable_baro_{true};
@@ -102,14 +104,12 @@ private:
   uint32_t vslam_pos_delay_ms_{100};
   uint32_t vslam_vel_delay_ms_{100};
   uint32_t vslam_yaw_delay_ms_{100};
-  uint32_t icp_pos_delay_ms_{80};
-  uint32_t icp_vel_delay_ms_{80};
-  uint32_t icp_yaw_delay_ms_{80};
   uint32_t baro_delay_ms_{50};
   uint32_t mag_delay_ms_{25};
   std::string ext_nav_align_{"gps_compass"};
   double ext_nav_sticky_gate_nsigma_{5.0};
   std::string vision_odom_topic_;
+  std::string lio_odom_topic_;
   std::string ekf_odom_topic_;
   std::string ekf_reset_topic_{"~/ekf_reset"};
   bool publish_ekf_tf_{true};
@@ -141,27 +141,28 @@ private:
   std::unique_ptr<VescRunner> vesc_runner_;
   std::unique_ptr<NtripRunner> ntrip_runner_;
 
-  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::MagneticField>::SharedPtr mag_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::FluidPressure>::SharedPtr baro_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr gps_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr fused_gps_pub_;
+  Out<sensor_msgs::msg::Imu>::Ptr imu_pub_;
+  Out<sensor_msgs::msg::MagneticField>::Ptr mag_pub_;
+  Out<sensor_msgs::msg::FluidPressure>::Ptr baro_pub_;
+  Out<sensor_msgs::msg::NavSatFix>::Ptr gps_pub_;
+  Out<sensor_msgs::msg::NavSatFix>::Ptr fused_gps_pub_;
   std::unique_ptr<HealthPublisher> health_;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr ekf_odom_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr ap_odom_pub_;
-  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr mission_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr mission_gps_pub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr armed_pub_;
-  rclcpp::Publisher<std_msgs::msg::UInt16MultiArray>::SharedPtr rc_pub_;
-  rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr gps_sats_pub_;
-  rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr gps_fix_type_pub_;
-  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr gps_h_acc_pub_;
-  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
-  rclcpp::Publisher<vesc_msgs::msg::VescStateStamped>::SharedPtr vesc_pub_;
-  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr control_state_pub_;
-  rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr rtcm_pub_;
-  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr vision_sub_;
+  Out<nav_msgs::msg::Odometry>::Ptr ekf_odom_pub_;
+  Out<nav_msgs::msg::Odometry>::Ptr ap_odom_pub_;
+  std::unique_ptr<TfOut> tf_broadcaster_;
+  Out<nav_msgs::msg::Path>::Ptr mission_pub_;
+  Out<nav_msgs::msg::Path>::Ptr mission_gps_pub_;
+  Out<std_msgs::msg::Bool>::Ptr armed_pub_;
+  Out<std_msgs::msg::UInt16MultiArray>::Ptr rc_pub_;
+  Out<std_msgs::msg::UInt8>::Ptr gps_sats_pub_;
+  Out<std_msgs::msg::UInt8>::Ptr gps_fix_type_pub_;
+  Out<std_msgs::msg::UInt32>::Ptr gps_h_acc_pub_;
+  Out<diagnostic_msgs::msg::DiagnosticArray>::Ptr diag_pub_;
+  Out<vesc_msgs::msg::VescStateStamped>::Ptr vesc_pub_;
+  Out<std_msgs::msg::Float64MultiArray>::Ptr control_state_pub_;
+  Out<std_msgs::msg::UInt8MultiArray>::Ptr rtcm_pub_;
+  std::shared_ptr<void> vision_sub_;
+  std::shared_ptr<void> lio_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr play_tune_sub_;
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr ekf_reset_sub_;
   rclcpp::TimerBase::SharedPtr edge_timer_;

@@ -122,6 +122,22 @@ TEST_F(AckermannTest, NanAndSilence)
   EXPECT_EQ(run(250, true, true, false).hold_reason, "lidar_unhealthy");
 }
 
+TEST_F(AckermannTest, LostEkfHoldsInAutoOnly)
+{
+  make(true);
+  mode(true);
+  EXPECT_TRUE(run(20).active);
+  ctrl->update_ekf_lost(true);
+  EXPECT_EQ(run(100).hold_reason, "ekf_lost");
+  ctrl->update_ekf_lost(false);  // after a reset
+  run(80);
+  mode(true);
+  EXPECT_TRUE(run(10).active);
+  switch_pwm = 1500.0f;  // semi: the driver steers, no EKF needed
+  ctrl->update_ekf_lost(true);
+  EXPECT_FALSE(run(20).hold);
+}
+
 TEST_F(AckermannTest, NotEngagedDoesNothing)
 {
   make(true);

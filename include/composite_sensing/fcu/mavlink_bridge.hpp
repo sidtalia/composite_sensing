@@ -38,6 +38,8 @@ public:
     double gcs_throttle_hz{10.0};
     std::vector<int64_t> gcs_throttle_msgids{26, 30, 31, 32, 33, 65};
     bool send_vision_to_fcu{true};
+    /** Every packet from the FCU on the dora output "mavlink", for recording. */
+    bool publish_raw{false};
     std::map<std::string, double> fcu_params;
     uint8_t system_id{255};
     uint8_t component_id{191};

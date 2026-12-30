@@ -88,6 +88,7 @@ private:
   double dataset_rate_hz_{30.0};
   /** When false, skip cuVSLAM and use dataset GT poses if available. */
   bool enable_vslam_{true};
+  bool publish_raw_{false};
   /**
    * Pose published on odom/TF: ``vslam`` (default) or ``gt`` (dataset).
    * With ``gt``, cuVSLAM still runs when enable_vslam (compute load) but
@@ -152,16 +153,14 @@ private:
 
   ColorSyncShm color_sync_shm_;
 
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  Out<nav_msgs::msg::Odometry>::Ptr odom_pub_;
   /** Dataset GT optical→FLU odom, same stamp as est when available. */
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr gt_odom_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr color_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr color_info_pub_;
+  Out<nav_msgs::msg::Odometry>::Ptr gt_odom_pub_;
+  FrameOut::Ptr color_pub_;
   ColorUndistorter color_undistort_;
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr depth_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr depth_info_pub_;
-  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
-  std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
+  FrameOut::Ptr depth_pub_;
+  std::unique_ptr<TfOut> tf_broadcaster_;
+  std::unique_ptr<TfOut> static_tf_broadcaster_;
 
   sensor_msgs::msg::CameraInfo color_camera_info_;
   sensor_msgs::msg::CameraInfo depth_camera_info_;

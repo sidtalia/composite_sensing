@@ -13,6 +13,7 @@
 #include "composite_sensing/fcu/hold_mode.hpp"
 #include "composite_sensing/fcu/low_level_controller.hpp"
 #include "composite_sensing/fcu/safety.hpp"
+#include "composite_sensing/io.hpp"
 
 namespace composite_sensing::fcu
 {
@@ -90,6 +91,7 @@ public:
   LlStatus tick_no_imu() override {return tick(nullptr, steady_s());}
   std::string health() const override;
   void update_lidar_ok();
+  void update_ekf_lost(bool lost) override;
   bool plant_feedback(float & steering_rad, float & wheelspeed_mps) const override;
 
   /** Wire autonomy, lidar health and /control_limits (VESC comes from FcuBus). */
@@ -126,6 +128,7 @@ private:
   float auto_wheelspeed_limit_{0.0f};
 
   HoldMode hold_;
+  bool ekf_lost_{false};
   /** Arrival time (steady clock) of the last sample of each input. */
   static constexpr double kNever = -1e9;
   double auto_t_{kNever};
@@ -147,8 +150,8 @@ private:
   float last_steering_rad_{0.0f};
 
   rclcpp::Subscription<ackermann_msgs::msg::AckermannDriveStamped>::SharedPtr auto_sub_;
-  rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr health_sub_;
-  rclcpp::Publisher<ackermann_msgs::msg::AckermannDriveStamped>::SharedPtr limits_pub_;
+  std::shared_ptr<void> health_sub_;
+  Out<ackermann_msgs::msg::AckermannDriveStamped>::Ptr limits_pub_;
 };
 
 }  // namespace composite_sensing::fcu

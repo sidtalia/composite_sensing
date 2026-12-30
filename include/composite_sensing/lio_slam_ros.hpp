@@ -24,10 +24,10 @@ public:
   LioSlamRos(rclcpp::Node & node, LioSlam & slam)
   : health_(node, "lidar_slam", [&slam] {return slam.status().error;})
   {
-    gps_sub_ = node.create_subscription<sensor_msgs::msg::NavSatFix>(
-      node.declare_parameter<std::string>("fast_lio.gps_topic", "/hound_fcu_control/gps/fused"),
+    gps_sub_ = make_in<sensor_msgs::msg::NavSatFix>(
+      node, "gps", node.declare_parameter<std::string>("fast_lio.gps_topic", "/hound_fcu_control/gps/fused"),
       rclcpp::QoS(50),
-      [&slam](sensor_msgs::msg::NavSatFix::ConstSharedPtr m) {
+      [&slam](std::shared_ptr<sensor_msgs::msg::NavSatFix> m) {
         // The FCU node repeats its last fix at 50 Hz with that fix's stamp, so a dead GPS shows up as
         // an old stamp. The covariance is in m^2, 0 = not known.
         slam.push_gps(
@@ -35,8 +35,8 @@ public:
             m->position_covariance[0] > 0.0 ? std::sqrt(m->position_covariance[0]) : 99.0,
             m->status.status >= 0});
       });
-    pub_ = node.create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
-      node.declare_parameter<std::string>(
+    pub_ = make_out<diagnostic_msgs::msg::DiagnosticArray>(
+      node, "map_status", node.declare_parameter<std::string>(
         "fast_lio.map_status_topic", "/lidar_inertial/map_status"), 10);
     timer_ = node.create_wall_timer(
       std::chrono::seconds(1), [this, &node, &slam] {publish(node, slam.status());});
@@ -83,8 +83,8 @@ private:
   HealthPublisher health_;
   std::string last_locate_;
   std::string last_save_;
-  rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr gps_sub_;
-  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_;
+  std::shared_ptr<void> gps_sub_;
+  Out<diagnostic_msgs::msg::DiagnosticArray>::Ptr pub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 

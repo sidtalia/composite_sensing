@@ -71,6 +71,7 @@ void LlRunner::loop(FcuBus & bus, std::atomic<bool> & running)
       vesc_seq = seq;
       controller_->update_vesc(vesc);
     }
+    controller_->update_ekf_lost(bus.ekf_lost.load(std::memory_order_relaxed));
 
     const LlStatus status = have_imu ? controller_->tick_imu(imu) : controller_->tick_no_imu();
     if (status.hold != was_held_) {

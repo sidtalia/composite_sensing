@@ -40,6 +40,43 @@ else()
     "Build Livox-SDK2 first; the lidar node is not built without it.")
 endif()
 
+# The nodes talk dora when dora starts them (include/composite_sensing/io.hpp). Same two options as hound_mapping:
+#   --cmake-args -DHOUND_DORA_ROOT=<dora v0.5.0 checkout with cargo build -p dora-node-api-cxx --release done>
+#     -DHOUND_ARROW_DIR=<dir with include/ and libarrow.so.*, for example the pyarrow package>
+# Without them the nodes are ROS only.
+set(DORA_IO "")
+if(HOUND_DORA_ROOT)
+  set(DORA_BRIDGE ${HOUND_DORA_ROOT}/target/cxxbridge/dora-node-api-cxx/install)
+  file(GLOB ARROW_LIB ${HOUND_ARROW_DIR}/libarrow.so.[0-9]*)
+  if(NOT ARROW_LIB)
+    message(FATAL_ERROR "HOUND_ARROW_DIR: no libarrow.so.* in '${HOUND_ARROW_DIR}'")
+  endif()
+  list(GET ARROW_LIB 0 ARROW_LIB)
+  add_library(dora_io STATIC ${DORA_BRIDGE}/dora-node-api.cc)
+  target_include_directories(dora_io SYSTEM PUBLIC ${DORA_BRIDGE} ${HOUND_ARROW_DIR}/include)
+  target_include_directories(dora_io PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/dora>)
+  target_compile_definitions(dora_io PUBLIC HAVE_DORA)
+  target_compile_options(dora_io PRIVATE -w)
+  target_compile_features(dora_io PUBLIC cxx_std_17)
+  target_link_libraries(dora_io PUBLIC ${HOUND_DORA_ROOT}/target/release/libdora_node_api_cxx.a ${ARROW_LIB} pthread dl z)
+  set(DORA_IO dora_io)
+  list(APPEND CMAKE_BUILD_RPATH ${HOUND_ARROW_DIR})
+  list(APPEND CMAKE_INSTALL_RPATH ${HOUND_ARROW_DIR})
+  add_executable(dora_ros_bridge dora/dora_ros_bridge.cpp)
+  ament_target_dependencies(dora_ros_bridge rclcpp sensor_msgs geometry_msgs nav_msgs tf2_ros)
+  target_link_libraries(dora_ros_bridge dora_io)
+  install(TARGETS dora_ros_bridge DESTINATION lib/${PROJECT_NAME})
+  if(BUILD_TESTING)
+    add_executable(test_dora_io test/test_dora_io.cpp)
+    target_include_directories(test_dora_io PRIVATE include)
+    ament_target_dependencies(test_dora_io rclcpp sensor_msgs geometry_msgs nav_msgs diagnostic_msgs)
+    target_link_libraries(test_dora_io dora_io)
+    add_test(NAME dora_io COMMAND test_dora_io)
+  endif()
+  install(PROGRAMS dora/dataflow.py dora/record.py dora/play.py dora/from_ros_bag.py DESTINATION lib/${PROJECT_NAME})
+  install(FILES dora/recording.py DESTINATION lib/${PROJECT_NAME})
+endif()
+
 # Prefer official NVIDIA cuVSLAM SDK under /opt/cuvslam; fall back to Isaac ROS.
 if(DEFINED ENV{CUVSLAM_INCLUDE_DIR} AND DEFINED ENV{CUVSLAM_LIB})
   set(CUVSLAM_INCLUDE_DIR "$ENV{CUVSLAM_INCLUDE_DIR}")
@@ -89,6 +126,7 @@ ament_target_dependencies(stereo_composite_modular_node
   tf2_ros
 )
 target_link_libraries(stereo_composite_modular_node
+  ${DORA_IO}
   Eigen3::Eigen
   ${realsense2_LIBRARY}
   ${CUVSLAM_LIB}
@@ -123,8 +161,8 @@ target_link_libraries(ess_depth_backend PUBLIC
 target_compile_features(ess_depth_backend PUBLIC cxx_std_17)
 
 add_executable(ess_depth_node src/ess_depth_node.cpp)
-ament_target_dependencies(ess_depth_node rclcpp diagnostic_msgs sensor_msgs)
-target_link_libraries(ess_depth_node ess_depth_backend)
+ament_target_dependencies(ess_depth_node rclcpp diagnostic_msgs sensor_msgs geometry_msgs nav_msgs tf2_ros)
+target_link_libraries(ess_depth_node ess_depth_backend ${DORA_IO})
 target_compile_features(ess_depth_node PUBLIC cxx_std_17)
 
 add_executable(ess_bench src/ess_bench.cpp)
@@ -210,6 +248,7 @@ if(HAVE_LIVOX_SDK)
     tf2_ros
   )
   target_link_libraries(lidar_mesh_composite_node
+    ${DORA_IO}
     ${PCL_LIBRARIES}
     ${LIO_SLAM_LIBS}
     Eigen3::Eigen
@@ -265,7 +304,9 @@ if(HAVE_LIVOX_SDK)
     rclcpp
     diagnostic_msgs
     sensor_msgs
+    geometry_msgs
     nav_msgs
+    tf2_ros
   )
   target_link_libraries(fast_lio_replay
     ${PCL_LIBRARIES}
@@ -288,7 +329,7 @@ if(HAVE_LIVOX_SDK)
   target_compile_features(lidar_mesh_composite_node PUBLIC cxx_std_17)
   set_target_properties(
     lidar_mesh_composite_node fast_lio_replay fast_lio_self_check
-    PROPERTIES BUILD_RPATH "/usr/local/lib" INSTALL_RPATH "/usr/local/lib")
+    PROPERTIES BUILD_RPATH "/usr/local/lib;${HOUND_ARROW_DIR}" INSTALL_RPATH "/usr/local/lib;${HOUND_ARROW_DIR}")
 else()
   message(WARNING
     "lidar_mesh_composite DISABLED (need Livox-SDK2)")
@@ -394,42 +435,14 @@ if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
   add_dependencies(mesh_pf_node mesh_pf_rayquery_spv)
 
   # mesh_pf as a dora node (dora/mesh_pf_dora_node.cpp): same backend, ROS replaced at the edges.
-  #   colcon build --packages-select composite_sensing --cmake-args -DMESH_PF_DORA_ROOT=<dora v0.5.0 checkout with
-  #     cargo build -p dora-node-api-cxx --release done> -DMESH_PF_ARROW_DIR=<dir with include/ and libarrow.so.*>
-  if(MESH_PF_DORA_ROOT)
+  if(DORA_IO)
     find_package(yaml-cpp REQUIRED)
-    set(MESH_PF_DORA_BRIDGE ${MESH_PF_DORA_ROOT}/target/cxxbridge/dora-node-api-cxx/install)
-    file(GLOB MESH_PF_ARROW_LIB ${MESH_PF_ARROW_DIR}/libarrow.so.[0-9]*)
-    if(NOT MESH_PF_ARROW_LIB)
-      message(FATAL_ERROR "MESH_PF_ARROW_DIR: no libarrow.so.* in '${MESH_PF_ARROW_DIR}'")
-    endif()
-    list(GET MESH_PF_ARROW_LIB 0 MESH_PF_ARROW_LIB)
-    add_executable(mesh_pf_dora
-      dora/mesh_pf_dora_node.cpp
-      ${MESH_PF_SRCS}
-      ${MESH_PF_DORA_BRIDGE}/dora-node-api.cc
-    )
-    target_include_directories(mesh_pf_dora PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/include
-      ${CMAKE_CURRENT_SOURCE_DIR}/dora
-      ${CMAKE_CURRENT_BINARY_DIR}
-      ${MESH_PF_DORA_BRIDGE}
-      ${MESH_PF_ARROW_DIR}/include
-    )
+    add_executable(mesh_pf_dora dora/mesh_pf_dora_node.cpp ${MESH_PF_SRCS})
+    target_include_directories(mesh_pf_dora PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR})
     # tf2 (BufferCore + LinearMath) and the geometry_msgs structs only: no rclcpp, no DDS.
     ament_target_dependencies(mesh_pf_dora tf2 geometry_msgs)
-    target_link_libraries(mesh_pf_dora
-      assimp::assimp
-      Eigen3::Eigen
-      Vulkan::Vulkan
-      yaml-cpp
-      ${MESH_PF_DORA_ROOT}/target/release/libdora_node_api_cxx.a
-      ${MESH_PF_ARROW_LIB}
-      pthread dl z
-    )
+    target_link_libraries(mesh_pf_dora dora_io assimp::assimp Eigen3::Eigen Vulkan::Vulkan yaml-cpp)
     add_dependencies(mesh_pf_dora mesh_pf_rayquery_spv)
-    target_compile_features(mesh_pf_dora PUBLIC cxx_std_17)
-    set_target_properties(mesh_pf_dora PROPERTIES BUILD_RPATH ${MESH_PF_ARROW_DIR} INSTALL_RPATH ${MESH_PF_ARROW_DIR})
     install(TARGETS mesh_pf_dora DESTINATION lib/${PROJECT_NAME})
   endif()
 else()
@@ -511,7 +524,7 @@ if(EXISTS "${INERTIAL_NAV_SHIM}/nav_filter" AND EXISTS "${INERTIAL_NAV_ROS2}/src
     serial_driver
     io_context
   )
-  target_link_libraries(hound_fcu_control_modular_node Boost::system)
+  target_link_libraries(hound_fcu_control_modular_node ${DORA_IO} Boost::system)
   target_compile_features(hound_fcu_control_modular_node PUBLIC cxx_std_17)
 
   if(BUILD_TESTING)
@@ -520,6 +533,23 @@ if(EXISTS "${INERTIAL_NAV_SHIM}/nav_filter" AND EXISTS "${INERTIAL_NAV_ROS2}/src
     target_compile_features(test_pid_safety PUBLIC cxx_std_17)
     ament_target_dependencies(test_pid_safety rclcpp)
 
+    add_executable(test_ekf_runner
+      test/test_ekf_runner.cpp
+      src/fcu/ekf_runner.cpp
+      ${INERTIAL_NAV_SHIM}/nav_filter/estimator_22states.cpp
+      ${INERTIAL_NAV_SHIM}/nav_filter/estimator_utilities.cpp
+      ${INERTIAL_NAV_SHIM}/nav_filter/ekf_time.cpp
+      ${INERTIAL_NAV_SHIM}/nav_filter/yaw_fusion.cpp
+      ${INERTIAL_NAV_SHIM}/nav_filter/wmt_shim.cpp
+      ${INERTIAL_NAV_ROS2}/src/frame_conversions.cpp
+    )
+    target_include_directories(test_ekf_runner PRIVATE
+      include ${INERTIAL_NAV_SHIM}/nav_filter ${INERTIAL_NAV_ROS2}/include)
+    target_compile_definitions(test_ekf_runner PRIVATE NOMINMAX)
+    target_compile_options(test_ekf_runner PRIVATE -Wno-unused-parameter -Wno-reorder -Wno-class-memaccess)
+    ament_target_dependencies(test_ekf_runner rclcpp sensor_msgs geometry_msgs nav_msgs tf2)
+    target_compile_features(test_ekf_runner PRIVATE cxx_std_17)
+    add_test(NAME ekf_runner COMMAND test_ekf_runner)
     ament_add_gtest(test_holonomic_ll_controller
       test/test_holonomic_ll_controller.cpp
       src/fcu/holonomic_ll_controller.cpp
@@ -554,6 +584,9 @@ if(EXISTS "${INERTIAL_NAV_SHIM}/nav_filter" AND EXISTS "${INERTIAL_NAV_ROS2}/src
       rclcpp
       ackermann_msgs
       diagnostic_msgs
+      sensor_msgs
+      geometry_msgs
+      tf2_ros
       libmavconn
     )
   endif()

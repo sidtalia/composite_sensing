@@ -703,6 +703,7 @@ private:
           {"stamp", dm::arr_f64(static_cast<double>(stamp) * 1e-9)},
           {"stamp_ns", dm::arr_i64(stamp)},
           {"frame_id", dm::arr_str(map_frame_)},
+          {"topic", dm::arr_str("/localization/mesh_pose")},
           {"pose", dm::arr_nd(p, sizeof(p), {7}, "<f8")},
           {"covariance", dm::arr_nd(pose.covariance.data(), 36 * sizeof(double), {36}, "<f8")}}));
   }

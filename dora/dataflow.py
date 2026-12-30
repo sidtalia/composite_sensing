@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Write a dora dataflow of the composite_sensing nodes.
+
+  dataflow.py CONFIG.json OUT_DIR && dora run OUT_DIR/dataflow.yml
+
+CONFIG.json:
+  nodes   {id: {"kind": camera | lidar | fcu | nn_depth | mesh_pf, "params": {ROS parameters}, "name": ROS node name}}
+  bridge  true (default): every output also as its ROS topic (dora_ros_bridge)
+  record  a new directory: the nodes send their raw sensor data and a record.py per node writes it there
+  play    {"path": a recording, ...}: play.py feeds the nodes instead of the sensors (its docstring has the options)
+  extra   more dora nodes, copied as they are (e.g. hound_mapping, input lidar: <lidar id>/lidar)
+The nodes are connected by kind: the FCU node reads the lidar node and the camera with enable_vslam, and so on.
+"""
+import json
+import sys
+from pathlib import Path
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+KINDS = {  # executable, default ROS name, outputs
+    "camera": ("stereo_composite_modular_node", "stereo_composite_node",
+               ["odometry", "gt_odometry", "color", "depth", "ir", "color_raw", "depth_raw", "tf", "static_tf", "health"]),
+    "lidar": ("lidar_mesh_composite_node", "lidar_mesh_composite",
+              ["odometry", "slam_path", "slam_odometry", "lidar", "lidar_raw", "imu", "core_temp", "environment_temp",
+               "map_status", "health", "static_tf"]),
+    "fcu": ("hound_fcu_control_modular_node", "hound_fcu_control",
+            ["imu", "mag", "baro", "gps", "gps_fused", "odometry", "ap_odometry", "mission_path", "mission_gps", "armed",
+             "rc", "gps_satellites", "gps_fix_type", "gps_h_acc", "diagnostics", "control_state", "control_limits", "vesc",
+             "rtcm", "tf", "health", "mavlink", "mavlink_tx"]),
+    "nn_depth": ("ess_depth_node", "ess_depth", ["health"]),
+    "mesh_pf": ("mesh_pf_dora", "mesh_pf", ["mesh_pose", "map_odom", "status", "particles"]),
+}
+NOT_ROS = {"ir", "color_raw", "depth_raw", "mavlink", "mavlink_tx", "status", "particles"}  # no ROS form
+# Raw data: {output: the node's input that takes it in a replay}, and the parameters that switch each side on.
+RAW = {"camera": {"ir": "raw_ir", "color_raw": "raw_color", "depth_raw": "raw_depth", "static_tf": "raw_static_tf"},
+       "lidar": {"lidar_raw": "raw_lidar", "imu": "raw_imu"}, "fcu": {"mavlink": "raw_mavlink"}}
+RAW_ON = {"camera": {"publish_raw": True}, "lidar": {"publish_raw_cloud": True}, "fcu": {"publish_raw": True}}
+# A recorded cloud's stamp already has the wire latency taken off.
+FAKE = {"camera": {"camera_backend": "fake"}, "lidar": {"lidar_backend": "fake", "deskew.wire_latency_ms": 0.0},
+        "fcu": {"fcu_url": "fake"}}
+
+
+def queue(output, big=4):
+    """dora drops the oldest message of a full queue: a short one for images and clouds, a long one for the rest."""
+    return big if output.startswith(("color", "depth", "ir", "lidar")) else 1000
+
+
+def build(cfg, out_dir, lib_dir):
+    """The dataflow as a dict; writes the nodes' parameter files into out_dir."""
+    nodes, flow, outputs = cfg["nodes"], [], {}
+
+    def one(kind):
+        ids = [i for i, n in nodes.items() if n["kind"] == kind]
+        if len(ids) > 1:
+            raise ValueError(f"more than one {kind} node: {ids}")
+        return ids[0] if ids else None
+
+    def edge(node, output, big=4):
+        return {"source": f"{node}/{output}", "queue_size": queue(output, big)}
+
+    for i, n in nodes.items():
+        if n["kind"] not in KINDS:
+            raise ValueError(f"{i}: kind must be one of {list(KINDS)}")
+    lidar, fcu = one("lidar"), one("fcu")
+    one("mesh_pf")
+    vslam = [i for i, n in nodes.items() if n["kind"] == "camera" and n.get("params", {}).get("enable_vslam", True)]
+    if fcu and len(vslam) > 1:
+        raise ValueError(f"the FCU node takes cuVSLAM from one camera, but enable_vslam is on for {vslam}")
+
+    for i, n in nodes.items():
+        kind, params = n["kind"], dict(n.get("params", {}))
+        exe, name, outs = KINDS[kind]
+        if kind == "nn_depth":
+            outs = outs + [f"depth_{c}" for c in params["camera_names"]]
+        outputs[i] = outs
+        if kind == "fcu" and not lidar:
+            params["lio_odom_topic"] = ""  # the EKF takes its pose from cuVSLAM then
+        params.update(RAW_ON.get(kind, {}) if cfg.get("record") else {})
+        params.update(FAKE.get(kind, {}) if cfg.get("play") else {})
+        file = out_dir / f"{i}.yaml"
+        file.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
+        inputs = {"tick": "dora/timer/millis/100"}  # keeps a node without inputs alive, and tells it when dora stops
+        if kind == "fcu":
+            if vslam:
+                inputs["vslam_odometry"] = edge(vslam[0], "odometry")
+            if lidar:
+                inputs.update(lio_odometry=edge(lidar, "odometry"), lidar_health=edge(lidar, "health"))
+        elif kind == "lidar" and fcu:
+            fused = params.get("fast_lio.gps_topic", "fused").endswith("fused")
+            inputs["gps"] = edge(fcu, "gps_fused" if fused else "gps")
+        elif kind == "mesh_pf":
+            if not (lidar and fcu):
+                raise ValueError("mesh_pf needs a lidar and an fcu node")
+            inputs = {"tick": "dora/timer/millis/10", "lidar": edge(lidar, "lidar"), "odom": edge(fcu, "odometry")}
+        if cfg.get("play"):
+            for out, raw in RAW.get(kind, {}).items():
+                inputs[raw] = {"source": f"play/{i}_{out}", "queue_size": queue(out)}
+        node = {"id": i, "path": str(lib_dir / exe), "inputs": inputs, "outputs": outs}
+        if kind == "mesh_pf":
+            node["env"] = {"MESH_PF_CONFIG": str(file)}
+        else:
+            node["args"] = f"--ros-args -r __node:={n.get('name', name)} --params-file {file}"
+        flow.append(node)
+
+    tick = {"tick": "dora/timer/millis/100"}
+    raw = {f"{i}_{o}": edge(i, o, big=30) for i, n in nodes.items() for o in RAW.get(n["kind"], {})}
+    if cfg.get("bridge", True):
+        flow.append({"id": "ros_bridge", "path": str(lib_dir / "dora_ros_bridge"), "inputs": tick | {
+            f"{i}_{o}": edge(i, o) for i, outs in outputs.items() for o in outs if o not in NOT_ROS}})
+    if cfg.get("record"):
+        for i, n in nodes.items():  # a process each: one Python process is too slow for all, and dora then drops silently
+            if n["kind"] in RAW:
+                flow.append({"id": f"record_{i}", "path": str(HERE / "record.py"),
+                             "env": {"RECORD_DIR": str(Path(cfg["record"]) / i)},
+                             "inputs": tick | {k: v for k, v in raw.items() if v["source"].startswith(f"{i}/")}})
+    if cfg.get("play"):
+        flow.append({"id": "play", "path": str(HERE / "play.py"), "env": {"PLAY": json.dumps(cfg["play"])},
+                     "inputs": tick, "outputs": list(raw)})
+    return {"nodes": flow + cfg.get("extra", [])}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    from ament_index_python.packages import get_package_prefix
+    out = Path(sys.argv[2]).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    lib = Path(get_package_prefix("composite_sensing")) / "lib" / "composite_sensing"
+    flow = build(json.loads(Path(sys.argv[1]).read_text()), out, lib)
+    (out / "dataflow.yml").write_text(yaml.safe_dump(flow, sort_keys=False))
+    print(out / "dataflow.yml")

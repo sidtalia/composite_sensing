@@ -16,9 +16,26 @@
 #include "composite_sensing/frame_conventions.hpp"
 #include "composite_sensing/vo_twist.hpp"
 #include "composite_sensing/realsense_camera_device.hpp"
+#ifdef HAVE_DORA
+#include "composite_sensing/fake_sensor.hpp"
+#endif
 
 namespace composite_sensing {
 namespace {
+
+/** A copy of a ColorFrame or DepthFrame, without the header. */
+template<class Frame>
+sensor_msgs::msg::Image to_image(const Frame & f, const char * encoding, int pixel_bytes)
+{
+  sensor_msgs::msg::Image im;
+  im.height = static_cast<uint32_t>(f.height);
+  im.width = static_cast<uint32_t>(f.width);
+  im.encoding = encoding;
+  im.step = static_cast<uint32_t>(f.stride > 0 ? f.stride : f.width * pixel_bytes);
+  im.data.assign(f.pixels, f.pixels + static_cast<size_t>(im.step) * im.height);
+  return im;
+}
+
 
 rclcpp::QoS sensor_qos(size_t depth = 5)
 {
@@ -73,15 +90,15 @@ StereoCompositeModularNode::StereoCompositeModularNode(
 {
   declare_params();
 
-  tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
-  static_tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
+  tf_broadcaster_ = std::make_unique<TfOut>(*this, false);
+  static_tf_broadcaster_ = std::make_unique<TfOut>(*this, true);
 
   rclcpp::QoS odom_qos(10);
   odom_qos.reliable();
-  odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(odom_topic_, odom_qos);
+  odom_pub_ = make_out<nav_msgs::msg::Odometry>(*this, "odometry", odom_topic_, odom_qos);
   if (camera_backend_ == "dataset") {
-    gt_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(
-      "/dataset/gt_odometry", odom_qos);
+    gt_odom_pub_ = make_out<nav_msgs::msg::Odometry>(
+      *this, "gt_odometry", "/dataset/gt_odometry", odom_qos);
   }
 
   color_optical_frame_ = camera_name_ + "_color_optical_frame";
@@ -89,10 +106,8 @@ StereoCompositeModularNode::StereoCompositeModularNode(
 
   if (enable_color_) {
     const std::string base = "/" + camera_name_ + "/color";
-    color_pub_ = create_publisher<sensor_msgs::msg::Image>(
-      base + "/image_raw", color_image_qos());
-    color_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(
-      base + "/camera_info", color_image_qos());
+    color_pub_ = std::make_shared<FrameOut>(
+      *this, "color", camera_name_, base + "/image_raw", base + "/camera_info", color_image_qos());
     if ((color_sync_role_ == "master" || color_sync_role_ == "follower") &&
       !color_sync_shm_name_.empty())
     {
@@ -117,10 +132,8 @@ StereoCompositeModularNode::StereoCompositeModularNode(
         "align_depth=true requires color; enabling color streams");
       enable_color_ = true;
       const std::string cbase = "/" + camera_name_ + "/color";
-      color_pub_ = create_publisher<sensor_msgs::msg::Image>(
-        cbase + "/image_raw", color_image_qos());
-      color_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(
-        cbase + "/camera_info", color_image_qos());
+      color_pub_ = std::make_shared<FrameOut>(
+      *this, "color", camera_name_, cbase + "/image_raw", cbase + "/camera_info", color_image_qos());
     }
     const std::string base = align_depth_
       ? ("/" + camera_name_ + "/aligned_depth_to_color")
@@ -129,9 +142,8 @@ StereoCompositeModularNode::StereoCompositeModularNode(
     if (align_depth_) {
       depth_optical_frame_ = color_optical_frame_;
     }
-    depth_pub_ = create_publisher<sensor_msgs::msg::Image>(base + image_name, sensor_qos());
-    depth_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(
-      base + "/camera_info", sensor_qos());
+    depth_pub_ = std::make_shared<FrameOut>(
+      *this, "depth", camera_name_, base + image_name, base + "/camera_info", sensor_qos());
   }
 
   start_pipeline();
@@ -200,6 +212,13 @@ void StereoCompositeModularNode::declare_params()
   dataset_view_ = declare_parameter<std::string>("dataset_view", "front");
   dataset_loop_ = declare_parameter<bool>("dataset_loop", true);
   dataset_rate_hz_ = declare_parameter<double>("dataset_rate_hz", 30.0);
+  // For recording, dora only: outputs "ir" (every pair), "color_raw" (every frame, as the camera gave it) and
+  // "depth_raw" (30 Hz). "color" and "depth" stay as they are.
+  publish_raw_ = declare_parameter<bool>("publish_raw", false);
+  if (publish_raw_ && !started_by_dora()) {
+    RCLCPP_WARN(get_logger(), "publish_raw works only inside a dora dataflow: no raw images");
+    publish_raw_ = false;
+  }
   enable_vslam_ = declare_parameter<bool>("enable_vslam", true);
   odom_source_ = declare_parameter<std::string>("odom_source", "vslam");
   infra_width_ = declare_parameter<int>("infra_width", 640);
@@ -329,7 +348,19 @@ void StereoCompositeModularNode::start_pipeline()
       "DatasetCameraDevice open: path=%s view=%s rate=%.1fHz loop=%s",
       dataset_path_.c_str(), dataset_view_.c_str(), dataset_rate_hz_,
       dataset_loop_ ? "true" : "false");
+#ifdef HAVE_DORA
+  } else if (camera_backend_ == "fake" && started_by_dora()) {
+    auto cam = std::make_unique<FakeCamera>();
+    cam->open(cfg);
+    color_camera_info_ = cam->color_camera_info();
+    depth_camera_info_ = cam->depth_camera_info();
+    camera_ = std::move(cam);
+#endif
   } else {
+    if (camera_backend_ != "realsense") {
+      throw std::runtime_error(
+              "camera_backend " + camera_backend_ + ": use realsense, dataset, or fake inside a dora dataflow");
+    }
     auto cam = std::make_unique<RealsenseCameraDevice>();
     cam->open(cfg);
     if (enable_color_) {
@@ -412,6 +443,10 @@ void StereoCompositeModularNode::publish_static_tfs()
     tfs = dataset_camera_->static_camera_tfs(camera_name_);
   } else if (auto * rs = dynamic_cast<RealsenseCameraDevice *>(camera_.get())) {
     tfs = rs->static_camera_tfs(camera_name_);
+#ifdef HAVE_DORA
+  } else if (auto * fake = dynamic_cast<FakeCamera *>(camera_.get())) {
+    tfs = fake->static_camera_tfs();
+#endif
   }
   const auto now = get_clock()->now();
   for (auto & tf : tfs) {
@@ -427,6 +462,9 @@ void StereoCompositeModularNode::capture_loop()
 {
   using clock = std::chrono::steady_clock;
   int frame_id = 0;
+#ifdef HAVE_DORA
+  const StereoCalibration raw_calibration = camera_->stereo_calibration();
+#endif
   int64_t prev_ts = -1;
   int64_t last_track_ts = -1;
   PoseTwist pose_twist;
@@ -517,6 +555,14 @@ void StereoCompositeModularNode::capture_loop()
       while (camera_->poll_color(color_f)) {
         color_in_n_.fetch_add(1, std::memory_order_relaxed);
         ++color_raw_count;
+#ifdef HAVE_DORA
+        if (publish_raw_) {
+          sensor_msgs::msg::Image raw = to_image(color_f, "rgb8", 3);
+          raw.header.stamp = this->get_clock()->now();
+          raw.header.frame_id = color_optical_frame_;
+          DoraIo::get().send("color_raw", dora_encode_frame(raw, color_camera_info_, camera_name_, "", ""));
+        }
+#endif
         const int phase = color_raw_count % color_stride;
         const auto stamp = this->get_clock()->now();
         const int64_t t_ns = stamp.nanoseconds();
@@ -588,17 +634,7 @@ void StereoCompositeModularNode::capture_loop()
           continue;
         }
 
-        sensor_msgs::msg::Image img;
-        img.height = static_cast<uint32_t>(color_f.height);
-        img.width = static_cast<uint32_t>(color_f.width);
-        img.encoding = "rgb8";
-        img.is_bigendian = 0;
-        img.step = static_cast<uint32_t>(
-          color_f.stride > 0 ? color_f.stride : color_f.width * 3);
-        const size_t nbytes = static_cast<size_t>(img.step) * img.height;
-        img.data.resize(nbytes);
-        std::memcpy(img.data.data(), color_f.pixels, nbytes);
-        publish_color_slot(std::move(img), stamp);
+        publish_color_slot(to_image(color_f, "rgb8", 3), stamp);
         last_color_ns_ = steady_ns();
         if (color_is_master && color_sync_shm_.ok()) {
           color_sync_shm_.write_stamp_ns(static_cast<uint64_t>(t_ns));
@@ -611,6 +647,11 @@ void StereoCompositeModularNode::capture_loop()
       continue;
     }
     ir_in_n_.fetch_add(1, std::memory_order_relaxed);
+#ifdef HAVE_DORA
+    if (publish_raw_) {
+      DoraIo::get().send("ir", dora_encode_stereo(stereo, raw_calibration));
+    }
+#endif
     last_ir_ns_ = steady_ns();
     if (enable_depth_) {
       // Depth rides the stereo module frameset (native) or aligns from it.
@@ -1068,13 +1109,11 @@ void StereoCompositeModularNode::color_worker()
       color_undistort_.apply(&img);
       auto info = color_undistort_.pinhole_info();
       info.header = img.header;
-      color_pub_->publish(img);
-      color_info_pub_->publish(info);
+      color_pub_->publish(img, info);
     } else {
       auto info = color_camera_info_;
       info.header = img.header;
-      color_pub_->publish(img);
-      color_info_pub_->publish(info);
+      color_pub_->publish(img, info);
     }
     color_pub_n_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1102,9 +1141,11 @@ void StereoCompositeModularNode::depth_worker()
   if (depth_publish_fps_ <= 0.0) {
     return;
   }
-  const auto period = std::chrono::duration_cast<clock::duration>(
+  const auto pub_period = std::chrono::duration_cast<clock::duration>(
     std::chrono::duration<double>(1.0 / depth_publish_fps_));
+  const auto period = publish_raw_ ? std::min<clock::duration>(pub_period, std::chrono::microseconds(33333)) : pub_period;
   auto next = clock::now();
+  auto next_pub = next;
 
   while (running_ && rclcpp::ok()) {
     {
@@ -1139,24 +1180,24 @@ void StereoCompositeModularNode::depth_worker()
       continue;
     }
 
-    sensor_msgs::msg::Image img;
+    sensor_msgs::msg::Image img = to_image(depth_f, "16UC1", 2);
     img.header.stamp = stamp;
     img.header.frame_id = depth_optical_frame_;
-    img.height = static_cast<uint32_t>(depth_f.height);
-    img.width = static_cast<uint32_t>(depth_f.width);
-    img.encoding = "16UC1";
-    img.is_bigendian = 0;
-    img.step = static_cast<uint32_t>(
-      depth_f.stride > 0 ? depth_f.stride : depth_f.width * 2);
-    const size_t nbytes = static_cast<size_t>(img.step) * img.height;
-    img.data.resize(nbytes);
-    std::memcpy(img.data.data(), depth_f.pixels, nbytes);
 
     auto info = depth_camera_info_;
     info.header = img.header;
-    depth_pub_->publish(img);
-    depth_info_pub_->publish(info);
-    depth_pub_n_.fetch_add(1, std::memory_order_relaxed);
+#ifdef HAVE_DORA
+    if (publish_raw_) {
+      DoraIo::get().send("depth_raw", dora_encode_frame(img, info, camera_name_, "", ""));
+    }
+#endif
+    if (clock::now() >= next_pub) {
+      depth_pub_->publish(img, info);
+      depth_pub_n_.fetch_add(1, std::memory_order_relaxed);
+      do {
+        next_pub += pub_period;
+      } while (next_pub <= clock::now());
+    }
 
     now = clock::now();
     do {

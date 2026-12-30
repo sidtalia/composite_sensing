@@ -13,6 +13,9 @@
 #include <tf2_eigen/tf2_eigen.hpp>
 
 #include "composite_sensing/livox_lidar_device.hpp"
+#ifdef HAVE_DORA
+#include "composite_sensing/fake_sensor.hpp"
+#endif
 
 namespace composite_sensing
 {
@@ -130,15 +133,20 @@ void LidarMeshCompositeNode::declare_params()
 
 void LidarMeshCompositeNode::start_pipeline()
 {
-  if (lidar_backend_ != "livox") {
-    throw std::runtime_error("Unknown lidar_backend: " + lidar_backend_ + " (only livox is supported)");
+  if (lidar_backend_ == "livox") {
+    auto livox = std::make_unique<LivoxLidarDevice>();
+    if (!config_path_.empty()) {
+      livox->set_config_path(config_path_);
+    }
+    livox->set_frame_time_ms(frame_time_ms_);
+    lidar_ = std::move(livox);
+#ifdef HAVE_DORA
+  } else if (lidar_backend_ == "fake" && started_by_dora()) {
+    lidar_ = std::make_unique<FakeLidar>();
+#endif
+  } else {
+    throw std::runtime_error("lidar_backend " + lidar_backend_ + ": use livox, or fake inside a dora dataflow");
   }
-  auto livox = std::make_unique<LivoxLidarDevice>();
-  if (!config_path_.empty()) {
-    livox->set_config_path(config_path_);
-  }
-  livox->set_frame_time_ms(frame_time_ms_);
-  lidar_ = std::move(livox);
 
   LidarOpenConfig lcfg;
   lcfg.range_min = range_min_;
@@ -154,7 +162,7 @@ void LidarMeshCompositeNode::start_pipeline()
   lcfg.enable_imu = true;  // FAST-LIO needs it
   lidar_->open(lcfg);
 
-  static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
+  static_tf_ = std::make_unique<TfOut>(*this, true);
   publish_static_lidar_tf();
 
   {
@@ -180,14 +188,14 @@ void LidarMeshCompositeNode::start_pipeline()
         get_logger(), "lidar point noise on: N(0, %.4f m), seed %u",
         lio_cfg.point_noise_std_m, lio_cfg.point_noise_seed);
     }
-    lio_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(
-      fast_lio_odom_topic_, 10);
-    slam_path_pub_ = create_publisher<nav_msgs::msg::Path>(
-      declare_parameter<std::string>(
+    lio_odom_pub_ = make_out<nav_msgs::msg::Odometry>(
+      *this, "odometry", fast_lio_odom_topic_, 10);
+    slam_path_pub_ = make_out<nav_msgs::msg::Path>(
+      *this, "slam_path", declare_parameter<std::string>(
         "fast_lio.slam_path_topic", "/lidar_inertial/slam_path"),
       10);
-    slam_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(
-      declare_parameter<std::string>(
+    slam_odom_pub_ = make_out<nav_msgs::msg::Odometry>(
+      *this, "slam_odometry", declare_parameter<std::string>(
         "fast_lio.slam_odom_topic", "/lidar_inertial/slam_odom"),
       10);
     slam_ = std::make_unique<LioSlam>(
@@ -207,23 +215,24 @@ void LidarMeshCompositeNode::start_pipeline()
   }
 
   if (publish_cloud_) {
-    cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(cloud_topic_, 2);
+    cloud_pub_ = make_out<sensor_msgs::msg::PointCloud2>(
+      *this, "lidar", cloud_topic_, 2);
   }
   if (publish_raw_cloud_) {
-    raw_cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
-      raw_cloud_topic_, 2);
+    raw_cloud_pub_ = make_out<sensor_msgs::msg::PointCloud2>(
+      *this, "lidar_raw", raw_cloud_topic_, 2);
   }
   if (!imu_topic_.empty()) {
-    imu_pub_ = create_publisher<sensor_msgs::msg::Imu>(
-      imu_topic_, rclcpp::SensorDataQoS());
+    imu_pub_ = make_out<sensor_msgs::msg::Imu>(
+      *this, "imu", imu_topic_, rclcpp::SensorDataQoS());
   }
   if (!core_temp_topic_.empty()) {
-    core_temp_pub_ = create_publisher<sensor_msgs::msg::Temperature>(
-      core_temp_topic_, 10);
+    core_temp_pub_ = make_out<sensor_msgs::msg::Temperature>(
+      *this, "core_temp", core_temp_topic_, 10);
   }
   if (!environment_temp_topic_.empty()) {
-    environment_temp_pub_ = create_publisher<sensor_msgs::msg::Temperature>(
-      environment_temp_topic_, 10);
+    environment_temp_pub_ = make_out<sensor_msgs::msg::Temperature>(
+      *this, "environment_temp", environment_temp_topic_, 10);
   }
 
   last_cloud_steady_ = std::chrono::steady_clock::now();
@@ -304,7 +313,7 @@ void LidarMeshCompositeNode::publish_imu()
 
 void LidarMeshCompositeNode::publish_cloud(
   const LidarFrame & cloud,
-  const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pub)
+  const Out<sensor_msgs::msg::PointCloud2>::Ptr & pub)
 {
   if (!pub) {
     return;

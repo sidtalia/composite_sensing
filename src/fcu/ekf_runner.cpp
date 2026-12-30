@@ -36,6 +36,11 @@ inline float isa_height_m(float pressure_pa, float sea_level_pa = 101325.0f)
   return 44330.0f * (1.0f - std::pow(pressure_pa / sea_level_pa, 0.190295f));
 }
 
+/** cuVSLAM velocity counts from this FAST-LIO pose on, 2 s. Before the filter has settled on its position it can break a moving start. */
+constexpr int kPosesBeforeVel = 20;
+/** Without pose and velocity for this long the filter often does not recover when they return, so it asks for a reset. */
+constexpr uint32_t kLostMs = 1000;
+
 bool accept_rate_limited(uint32_t stamp_ms_now, uint32_t & last_ms, float max_hz)
 {
   if (max_hz <= 0.0f) {
@@ -163,7 +168,7 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   using inertial_nav_ros2::frames::BodyAxes;
   using inertial_nav_ros2::frames::enu_position_to_ned;
   using inertial_nav_ros2::frames::enu_quat_to_ned_frd;
-  using inertial_nav_ros2::frames::enu_velocity_to_ned;
+  using inertial_nav_ros2::frames::frd_body_velocity_to_ned;
   using inertial_nav_ros2::frames::ned_frd_quat_to_enu;
   using inertial_nav_ros2::frames::ned_position_to_enu;
   using inertial_nav_ros2::frames::ned_velocity_to_frd_body;
@@ -179,7 +184,7 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   EkfSourceConfig cfg;
   cfg.init_ref = align_gps_compass ? InitReferenceSource::IMU_AHRS :
     InitReferenceSource::EXT_NAV;
-  cfg.ext_nav[0].enabled = true;
+  cfg.ext_nav[0].enabled = !cfg_.fuse_lio;
   cfg.ext_nav[0].fuse_height = true;
   cfg.ext_nav[0].fuse_yaw = true;
   cfg.ext_nav[0].fuse_vel = false;
@@ -187,11 +192,9 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   cfg.ext_nav[0].pos_delay_ms = cfg_.vslam_pos_delay_ms;
   cfg.ext_nav[0].vel_delay_ms = cfg_.vslam_vel_delay_ms;
   cfg.ext_nav[0].yaw_delay_ms = cfg_.vslam_yaw_delay_ms;
-  // Slot 1 reserved for ICP absolute pose (disabled; delays ready when fused).
-  cfg.ext_nav[1].enabled = false;
-  cfg.ext_nav[1].pos_delay_ms = cfg_.icp_pos_delay_ms;
-  cfg.ext_nav[1].vel_delay_ms = cfg_.icp_vel_delay_ms;
-  cfg.ext_nav[1].yaw_delay_ms = cfg_.icp_yaw_delay_ms;
+  cfg.ext_nav[1] = cfg.ext_nav[0];  // FAST-LIO; its delays are set per scan
+  cfg.ext_nav[1].enabled = cfg_.fuse_lio;
+  cfg.odom[0].enabled = cfg_.fuse_lio;  // cuVSLAM body velocity
   cfg.mag[0].enabled = cfg_.enable_mag;
   cfg.mag[0].delay_ms = cfg_.mag_delay_ms;
   cfg.gps[0].enabled = cfg_.enable_gps && cfg_.fuse_gps;
@@ -200,7 +203,6 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   cfg.baro_delay_ms = cfg_.baro_delay_ms;
   ekf.set_ekf_config(cfg);
   ekf.set_baro_enabled(cfg_.enable_baro);
-  ekf.set_ext_nav_enabled(0, true);
   ekf.set_mag_enabled(0, cfg_.enable_mag);
   ekf.setBaroFusionDelayMs(cfg_.baro_delay_ms);
   ekf.setMagFusionDelayMs(0, cfg_.mag_delay_ms);
@@ -209,8 +211,6 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   ekf.set_mag_interference_gain(cfg_.mag_interference_gain);
   ekf.setExtNavFusionDelaysMs(
     0, cfg_.vslam_pos_delay_ms, cfg_.vslam_vel_delay_ms, cfg_.vslam_yaw_delay_ms);
-  ekf.setExtNavFusionDelaysMs(
-    1, cfg_.icp_pos_delay_ms, cfg_.icp_vel_delay_ms, cfg_.icp_yaw_delay_ms);
   ekf.setExtNavStickyGateNStd(cfg_.ext_nav_sticky_gate_nsigma);
 
   uint64_t last_seq = 0;
@@ -218,6 +218,11 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
   bool have_prev = false;
   uint32_t prev_ms = 0;
   bool filter_reset = true;
+  bool started = false;
+  uint32_t aided_ms = 0;  // IMU time of the last pose, velocity or fix
+  bus.ekf_lost = true;
+  int imu_ticks_waiting = 0;
+  int poses = 0;
   const BodyAxes body_axes = BodyAxes::RosFlu;
   const int pub_every = std::max(1, 200 / std::max(1, cfg_.ekf_odom_hz));
   int imu_ticks_since_pub = 0;
@@ -226,6 +231,54 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
 
   bool mag_disabled_after_init = false;
   rclcpp::Time last_fix(0, 0, RCL_ROS_TIME);
+
+  const auto age_ms = [&imu](const rclcpp::Time & stamp) {
+      return static_cast<uint32_t>(std::max<int64_t>(0, (imu.stamp - stamp).nanoseconds() / 1000000));
+    };
+  const auto set_pose = [&](const ExtNavSample & s, float pos_sigma, float yaw_sigma, uint8_t id) {
+      float pos_ned[3], vel_frd[3], vel_ned[3], q_ned[4];
+      enu_position_to_ned(s.pos_enu, pos_ned);
+      geometry_msgs::msg::Quaternion q;
+      q.w = s.quat_wxyz[0];
+      q.x = s.quat_wxyz[1];
+      q.y = s.quat_wxyz[2];
+      q.z = s.quat_wxyz[3];
+      enu_quat_to_ned_frd(q, body_axes, q_ned);
+      ros_body_vector_to_frd(s.vel_body, body_axes, vel_frd);
+      frd_body_velocity_to_ned(vel_frd, q_ned, vel_ned);  // not fused (fuse_vel), only the start velocity
+      ekf.set_ext_nav_pose(
+        pos_ned, vel_ned, q_ned, pos_sigma, yaw_sigma, cfg_.vslam_vel_sigma_mps, true, id);
+    };
+
+  // nav_filter starts at speed zero, with the tilt from one accelerometer sample. Both are wrong in a moving car.
+  const auto set_start_state = [&] {
+      ExtNavSample first;
+      (cfg_.fuse_lio ? bus.lio : bus.ext_nav).copy_latest(first);
+      if (age_ms(first.stamp) > 1000) {
+        return;  // started by GPS, without a pose
+      }
+      float * st = ekf.ekf_core()->states;
+      geometry_msgs::msg::Quaternion q;
+      q.w = first.quat_wxyz[0];
+      q.x = first.quat_wxyz[1];
+      q.y = first.quat_wxyz[2];
+      q.z = first.quat_wxyz[3];
+      float q_ned[4];
+      enu_quat_to_ned_frd(q, body_axes, q_ned);
+      double roll, pitch, yaw, unused;
+      tf2::Matrix3x3(tf2::Quaternion(q_ned[1], q_ned[2], q_ned[3], q_ned[0])).getRPY(roll, pitch, unused);
+      tf2::Matrix3x3(tf2::Quaternion(st[1], st[2], st[3], st[0])).getRPY(unused, unused, yaw);
+      tf2::Quaternion level;
+      level.setRPY(roll, pitch, yaw);
+      st[0] = static_cast<float>(level.w());
+      st[1] = static_cast<float>(level.x());
+      st[2] = static_cast<float>(level.y());
+      st[3] = static_cast<float>(level.z());
+      float vel_frd[3];
+      ros_body_vector_to_frd(first.vel_body, body_axes, vel_frd);
+      frd_body_velocity_to_ned(vel_frd, st, &st[4]);
+      RCLCPP_INFO(logger_, "EKF started at %.1f m/s forward", vel_frd[0]);
+    };
 
   while (running.load(std::memory_order_relaxed)) {
     if (!bus.imu.wait_new(last_seq, imu, running)) {
@@ -242,6 +295,22 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
     }
     prev_ms = t_ms;
     have_prev = true;
+
+    // Without a pose the filter's covariance grows until the first pose breaks it (hundreds of m/s, no recovery), also when
+    // cuVSLAM velocity holds the speed. So it starts with the first pose, or at once when GPS is fused.
+    if (!started) {
+      ExtNavSample first;
+      started = cfg.gps[0].enabled ||
+        ((cfg_.fuse_lio ? bus.lio : bus.ext_nav).copy_latest(first) && age_ms(first.stamp) < 1000);
+      if (!started) {
+        if (++imu_ticks_waiting % 2000 == 0) {
+          RCLCPP_WARN(logger_, "EKF not started: no pose from %s yet", cfg_.fuse_lio ? "FAST-LIO" : "cuVSLAM");
+        }
+        continue;
+      }
+      aided_ms = t_ms;
+      bus.ekf_lost = false;
+    }
 
     float accel_ros[3] = {imu.ax, imu.ay, imu.az};
     float gyro_ros[3] = {imu.gx, imu.gy, imu.gz};
@@ -291,6 +360,7 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
       bus.gps.consume_fresh(gps) && gps.fix_type >= 3)
     {
       last_fix = gps.stamp;
+      aided_ms = t_ms;
       float vel_ned[3] = {0, 0, 0};
       const float course_rad = gps.cog_deg * static_cast<float>(M_PI / 180.0);
       vel_ned[0] = gps.vel_m_s * std::cos(course_rad);
@@ -303,19 +373,29 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
 
     ExtNavSample nav;
     if (ekf.is_initialized() && bus.ext_nav.consume_fresh(nav)) {
-      float pos_ned[3], vel_ned[3], q_ned[4];
-      enu_position_to_ned(nav.pos_enu, pos_ned);
-      enu_velocity_to_ned(nav.vel_enu, vel_ned);
-      geometry_msgs::msg::Quaternion q;
-      q.w = nav.quat_wxyz[0];
-      q.x = nav.quat_wxyz[1];
-      q.y = nav.quat_wxyz[2];
-      q.z = nav.quat_wxyz[3];
-      enu_quat_to_ned_frd(q, body_axes, q_ned);
-      ekf.set_ext_nav_pose(
-        pos_ned, vel_ned, q_ned,
-        cfg_.vslam_pos_sigma_m, cfg_.vslam_yaw_sigma_rad,
-        cfg_.vslam_vel_sigma_mps, true, 0);
+      if (!cfg_.fuse_lio) {
+        set_pose(nav, cfg_.vslam_pos_sigma_m, cfg_.vslam_yaw_sigma_rad, 0);
+        aided_ms = t_ms;
+      } else if (nav.has_vel && poses >= kPosesBeforeVel) {
+        float v[4];
+        ros_body_vector_to_frd(nav.vel_body, body_axes, v);
+        v[3] = nav.vel_sigma_mps > 0.0f ? nav.vel_sigma_mps : cfg_.vslam_vel_sigma_mps;
+        ekf.setOdomFusionDelayMs(0, age_ms(nav.stamp) + cfg_.vslam_vel_delay_ms);
+        ekf.setOdomData(v, true, 0);
+        aided_ms = t_ms;
+      }
+    }
+    if (ekf.is_initialized() && cfg_.fuse_lio && bus.lio.consume_fresh(nav)) {
+      // The pose is the car at the stamp (scan end). Yaw 0: the filter compares it with the current yaw anyway.
+      const uint32_t age = age_ms(nav.stamp);
+      ekf.setExtNavFusionDelaysMs(1, age, age, 0);
+      set_pose(nav, nav.pos_sigma_m, nav.yaw_sigma_rad, 1);
+      ++poses;
+      aided_ms = t_ms;
+    }
+    if (t_ms - aided_ms > kLostMs && !bus.ekf_lost) {
+      bus.ekf_lost = true;
+      RCLCPP_ERROR(logger_, "EKF lost: no pose and no velocity for %u ms. It needs an ekf_reset", kLostMs);
     }
 
     ExtNavStickyGlitchEvent glitch;
@@ -344,8 +424,12 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
         glitch.mahalanobis_d2, glitch.gate_threshold);
     }
 
+    const bool starts = !ekf.is_initialized();
     ekf.run_filter(filter_reset);
     filter_reset = false;
+    if (starts && ekf.is_initialized()) {
+      set_start_state();
+    }
 
     if (!ekf.is_initialized()) {
       continue;

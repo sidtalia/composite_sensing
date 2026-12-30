@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -173,10 +174,24 @@ struct ExtNavSample
 {
   rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
   float pos_enu[3]{0, 0, 0};
-  float vel_enu[3]{0, 0, 0};
+  float vel_body[3]{0, 0, 0};  // base_link axes (x forward, y left, z up)
   float quat_wxyz[4]{1, 0, 0, 0};  // ENU
   bool has_vel{false};
+  /** 1 sigma from the message. FAST-LIO fills the pose ones, cuVSLAM the velocity one; 0 = unknown. */
+  float pos_sigma_m{0};
+  float yaw_sigma_rad{0};
+  float vel_sigma_mps{0};
 };
+
+/**
+ * Real 1 sigma (m/s, per axis) of the cuVSLAM velocity from the one it claims. Fitted on 38 bags at 30 fps against the
+ * flight controller's velocity. shortcut: at 60 fps the claim doubles and the real error does not, so this is up to
+ * 2x too careful there; refit when 60 fps bags with images exist.
+ */
+inline double vslam_vel_sigma(double claimed)
+{
+  return std::hypot(0.16, 0.19 * claimed);
+}
 
 struct ApLocalPoseSample
 {
@@ -307,11 +322,14 @@ struct FcuBus
   LatestSlot<GpsSample> gps;
   LatestSlot<RcSample> rc;
   LatestSlot<FcuStateSample> state;
-  LatestSlot<ExtNavSample> ext_nav;
+  LatestSlot<ExtNavSample> ext_nav;  // cuVSLAM
+  LatestSlot<ExtNavSample> lio;  // FAST-LIO
   LatestSlot<ApLocalPoseSample> ap_local;
   LatestSlot<ManualControlCmd> manual_cmd;
   LatestSlot<VescSample> vesc;
   LatestSlot<EkfNavSample> ekf_nav;
+  /** The EKF has not started, or had neither pose nor velocity for a while. Only a reset ends the second. */
+  std::atomic<bool> ekf_lost{false};
   LatestSlot<ControlStateSample> control_state;
   RtcmQueue rtcm;
 };

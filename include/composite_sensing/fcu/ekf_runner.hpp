@@ -36,15 +36,13 @@ public:
     uint32_t vslam_pos_delay_ms{100};
     uint32_t vslam_vel_delay_ms{100};
     uint32_t vslam_yaw_delay_ms{100};
-    /** Reserved for ICP absolute-pose fusion (align-only today). */
-    uint32_t icp_pos_delay_ms{80};
-    uint32_t icp_vel_delay_ms{80};
-    uint32_t icp_yaw_delay_ms{80};
+    /** true: pose from FcuBus::lio and only body velocity from cuVSLAM. false: pose from cuVSLAM. */
+    bool fuse_lio{false};
     uint32_t baro_delay_ms{50};
     uint32_t mag_delay_ms{25};
     /** Baro height measurement sigma (m) → AttPosEKF::BaroSigma / R_hgt. */
     float baro_sigma_m{1.0f};
-    /** VSLAM / ext-nav measurement sigmas → set_ext_nav_pose R. */
+    /** cuVSLAM sigmas. Pose: only without fuse_lio. Velocity: only when the message has no covariance. */
     float vslam_pos_sigma_m{0.1f};
     float vslam_yaw_sigma_rad{0.1f};
     float vslam_vel_sigma_mps{0.2f};
