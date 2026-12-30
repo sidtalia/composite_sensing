@@ -12,13 +12,14 @@ Odom samples with stamp <= cloud stamp + ODOM_LEAD_NS go before the cloud, so th
 an interpolation between two samples on both sides. "now" (ROS /clock, dora: newest stamp seen) = newest stamp sent.
 
 Scenarios (seeds: inp["seed_pose7"] if present, else identity; "seed_perturbed" = seed * (0.3, -0.2, 0, yaw 4 deg);
-"seed_kidnapped" = seed * (6, -4, 0, yaw 40 deg)). All run the node defaults; PF_EXTRA_FILE overrides params.
+"seed_kidnapped" = seed * (6, -4, 0, yaw 40 deg); "seed_turned" = seed * yaw 180 deg). All run the node defaults; PF_EXTRA_FILE overrides params.
   tf / pose   the seeding paths (short inputs):
               tf    init_from_tf from a static aruco_map<-odom TF; trigger at scan 60, hunt 62..65 -> re-seed from the TF
               pose  wait_for_aruco_hunt: hunt + map_odom pose at scans 2..4; trigger + hunt + a perturbed pose at 70..74
   def_pf      seed TF from the inputs, nothing else: a full-bag track
   def_gps     global init in the input's init_bb6 box (a GPS fix +- 2 m), unknown heading
   def_cal_ok / def_cal_bad      kidnap detection off, normal vs kidnapped seed: read the confidence statistic
+  def_cal_turned / def_kid_turned  the same with the seed facing backwards: the wrong pose that fits best
   def_kid_none / _start / _mid  kidnap detection on: no kidnap; kidnapped seed; re-seeded wrong by the ArUco path at 60 s
   *_viz       the same with 256 particles per scan dumped for the video
 """
@@ -54,10 +55,10 @@ def yaw_pose(x, y, z, yaw):
 _TRACK = {"params": {"init_from_tf": True, "wait_for_aruco_hunt": False, "init_tf_parent": "aruco_map"},
           "start": [("seed_tf", "seed")], "before_cloud": {}}
 _GLOBAL = {"init_from_tf": False, "wait_for_aruco_hunt": False, "global_init_on_start": True}
-# Kidnap check box (bag 0830, prior frame) and the threshold: def_cal_ok min -5.30 (3 runs), def_cal_bad median -5.38.
-DEF_KIDNAP_THR = -5.35
-_KID = {"mushr_kidnap_detect": True, "mushr_kidnap_log_conf_per_beam": DEF_KIDNAP_THR,
+# Search box (bag 0830, prior frame); the limits are the node defaults.
+_KID = {"mushr_kidnap_detect": True,
         "init_bb": {"xmin": 18.0, "ymin": 64.0, "zmin": 30.0, "xmax": 62.0, "ymax": 108.0, "zmax": 46.0}}
+_CAL = {**_TRACK, "params": {**_TRACK["params"], "mushr_kidnap_detect": False}}
 
 SCENARIOS = {
     "tf": {"params": {"init_from_tf": True, "wait_for_aruco_hunt": False, "init_tf_parent": "aruco_map"},
@@ -71,8 +72,10 @@ SCENARIOS = {
                               74: [("hunting", False)]}},
     "def_pf": _TRACK,
     "def_gps": {"params": _GLOBAL, "start": [], "before_cloud": {}},
-    "def_cal_ok": _TRACK,
-    "def_cal_bad": {**_TRACK, "start": [("seed_tf", "seed_kidnapped")]},
+    "def_cal_ok": _CAL,
+    "def_cal_bad": {**_CAL, "start": [("seed_tf", "seed_kidnapped")]},
+    "def_cal_turned": {**_CAL, "start": [("seed_tf", "seed_turned")]},
+    "def_kid_turned": {**_TRACK, "params": {**_TRACK["params"], **_KID}, "start": [("seed_tf", "seed_turned")]},
     "def_kid_none": {**_TRACK, "params": {**_TRACK["params"], **_KID}},
     "def_kid_start": {**_TRACK, "params": {**_TRACK["params"], **_KID}, "start": [("seed_tf", "seed_kidnapped")]},
     "def_kid_mid": {"params": {"init_from_tf": False, "wait_for_aruco_hunt": True, "init_tf_parent": "aruco_map", **_KID},
@@ -89,7 +92,8 @@ def steps(inp, scenario):
     sc = SCENARIOS[scenario]
     seed = np.asarray(inp["seed_pose7"], np.float64) if "seed_pose7" in inp else IDENTITY
     token = {"seed": seed, "seed_perturbed": compose(seed, yaw_pose(0.3, -0.2, 0.0, np.deg2rad(4.0))),
-             "seed_kidnapped": compose(seed, yaw_pose(6.0, -4.0, 0.0, np.deg2rad(40.0)))}
+             "seed_kidnapped": compose(seed, yaw_pose(6.0, -4.0, 0.0, np.deg2rad(40.0))),
+             "seed_turned": compose(seed, yaw_pose(0.0, 0.0, 0.0, np.pi))}
 
     def sub(v):
         return token[v] if isinstance(v, str) else v

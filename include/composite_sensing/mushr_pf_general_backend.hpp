@@ -56,6 +56,10 @@ public:
     /** log(mean squashed weight) / (squash_eff * beams), the kidnap confidence. */
     double log_conf_per_beam{std::numeric_limits<double>::quiet_NaN()};
     bool relocalizing{false};
+    /** The pose can be used. Not at the start, once lost, or until a new seed or search fits. */
+    bool found{false};
+    /** Effective share of the particles, 1 / (N sum w^2), before resampling: 1 = all weights equal. */
+    double n_eff{std::numeric_limits<double>::quiet_NaN()};
   };
 
   void configure(const MeshLocalizerConfig & config);
@@ -104,6 +108,7 @@ private:
   void sensor_update(const LidarFrame & cloud);
   void resample();
   PoseMap mean_pose() const;
+  void clear_confidence();
   void start_regional();
   void regional_step();
 
@@ -127,12 +132,11 @@ private:
   bool tracking_{false};
   double anneal_t_s_{0.0};  // time since the last (re)initialisation, for the noise annealing
   int64_t last_stamp_ns_{0};
-  double last_log_conf_{0.0};
   size_t last_beams_{0};
   double squash_eff_{0.2};
 
   // Kidnapped detection + regional global localization (mushr_pf global_localization()).
-  bool conf_update_{false};
+  bool found_{false}, lost_{false};  // lost_ stays until a seed, global_init or search
   std::deque<double> conf_hist_;
   int region_{-1};
   int region_round_{0};

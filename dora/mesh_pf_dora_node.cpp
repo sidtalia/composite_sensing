@@ -431,6 +431,8 @@ private:
           {"localize_ms", dm::arr_f64(st_.t.localize_ms)},
           {"conf", dm::arr_f64(st_.t.log_conf_per_beam)},
           {"reloc", dm::arr_f64(st_.t.relocalizing ? 1.0 : 0.0)},
+          {"found", dm::arr_f64(st_.t.found ? 1.0 : 0.0)},
+          {"n_eff", dm::arr_f64(st_.t.n_eff)},
           {"motion_ms", dm::arr_f64(st_.t.motion_ms)},
           {"sensor_ms", dm::arr_f64(st_.t.sensor_ms)},
           {"resample_ms", dm::arr_f64(st_.t.resample_ms)}}));
@@ -675,8 +677,8 @@ private:
     if (debug_particles_n_ > 0) {
       pf_.snapshot(static_cast<size_t>(debug_particles_n_), particles_buf_);
     }
-    if (t.relocalizing) {
-      map_odom_lp_.reset();  // the search's result is taken as is, then smoothed again
+    if (!t.found) {
+      map_odom_lp_.reset();  // the next good pose is taken as is, then smoothed again
     }
     if (thr_infer_.ok(2000)) {
       LOG_INFO(
@@ -688,7 +690,9 @@ private:
     st_ = Status{true, pose && pose->valid, mode, t.n_beams, t};
     if (pose && pose->valid) {
       publish_pose(*pose, stamp);
-      publish_map_odom(*pose, stamp);
+      if (t.found) {  // lost: readers of map_odom see it go stale
+        publish_map_odom(*pose, stamp);
+      }
     }
   }
 

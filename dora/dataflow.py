@@ -106,7 +106,8 @@ def build(cfg, out_dir, lib_dir):
                 inputs[raw] = {"source": f"play/{i}_{out}", "queue_size": queue(out)}
         node = {"id": i, "path": str(lib_dir / exe), "inputs": inputs, "outputs": outs}
         if kind == "mesh_pf":
-            node["env"] = {"MESH_PF_CONFIG": str(file)}
+            # Vulkan, not CUDA: without this each start uses up one of the 32 share keys of the MPS server for good.
+            node["env"] = {"MESH_PF_CONFIG": str(file), "CUDA_MPS_PIPE_DIRECTORY": "/nonexistent"}
         else:
             node["args"] = f"--ros-args -r __node:={n.get('name', name)} --params-file {file}"
         flow.append(node)

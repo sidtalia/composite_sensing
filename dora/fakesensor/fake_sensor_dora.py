@@ -74,7 +74,7 @@ for step in tl.steps(inp, scenario):
             elif ev["id"] == "particles":   # no ordering across outputs: may come after that scan's status
                 parts[int(b["stamp_ns"])] = np.asarray(b["xyzyaw"], np.float32).reshape(-1, 4)
             elif ev["id"] == "status" and int(b["stamp_ns"]) == s:
-                st = {k: np.asarray(b[k], np.float64) for k in ("inliers", "conf", "reloc",
+                st = {k: np.asarray(b[k], np.float64) for k in ("inliers", "conf", "reloc", "found", "n_eff",
                                                                  "localize_ms", "motion_ms", "sensor_ms", "resample_ms") if k in b}
                 status[s] = st
                 break

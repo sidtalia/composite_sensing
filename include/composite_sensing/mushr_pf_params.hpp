@@ -39,6 +39,7 @@ void read_mushr_pf_params(MushrPfParams & m, D d, I i, B b)
   m.init_clearance_m = d("mushr_init_clearance_m", m.init_clearance_m);
   m.kidnap_detect = b("mushr_kidnap_detect", m.kidnap_detect);
   m.kidnap_log_conf_per_beam = d("mushr_kidnap_log_conf_per_beam", m.kidnap_log_conf_per_beam);
+  m.found_log_conf_per_beam = d("mushr_found_log_conf_per_beam", m.found_log_conf_per_beam);
   m.conf_history = i("mushr_conf_history", m.conf_history);
   m.regions = i("mushr_regions", m.regions);
   m.regional_rounds = i("mushr_regional_rounds", m.regional_rounds);

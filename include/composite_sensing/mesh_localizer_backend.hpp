@@ -56,11 +56,13 @@ struct MushrPfParams
    *  to the surface above it (robot height; also rejects slab undersides, whose only "space above" is the slab). */
   double init_clearance_m{0.5};
   /** Kidnapped detection + regional global localization (in mushr_pf it only runs after a global localization). */
-  bool kidnap_detect{false};
-  /** Threshold on the moving mean of log(mean squashed weight) / (squash * beams): mushr's 1e-20 at 60 rays, 0.2. */
-  // Calibrated on bag 0830 with the defaults (2026-12-24): correct runs min -5.30, kidnapped seed median -5.38.
-  double kidnap_log_conf_per_beam{-5.35};
-  int conf_history{10};
+  bool kidnap_detect{true};  // false: once lost, stay lost until a new seed
+  /** Mean fit of the last conf_history scans, log(mean squashed weight) / (squash * beams): lost below the first limit,
+   *  found from the second on (a wrong pose often lies between them). */
+  // Set on 18 runs: 3 drives of 2026-08-30, 2 meshes, right and wrong start poses (dora/README.md). Other maps may differ.
+  double kidnap_log_conf_per_beam{-5.65};
+  double found_log_conf_per_beam{-5.1};
+  int conf_history{30};
   int regions{25};
   int regional_rounds{5};
 };

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace composite_sensing
@@ -121,8 +122,7 @@ void MushrPfGeneralBackend::configure(const MeshLocalizerConfig & config)
   initialized_ = false;
   tracking_ = false;
   region_ = -1;
-  conf_update_ = false;
-  conf_hist_.clear();
+  clear_confidence();
   last_stamp_ns_ = 0;
 }
 
@@ -180,6 +180,12 @@ void MushrPfGeneralBackend::place_on_cells(const std::vector<Cell> & cells, size
   }
 }
 
+void MushrPfGeneralBackend::clear_confidence()
+{
+  conf_hist_.clear();
+  found_ = lost_ = false;
+}
+
 void MushrPfGeneralBackend::global_init()
 {
   std::lock_guard<std::mutex> lock(mu_);
@@ -188,8 +194,7 @@ void MushrPfGeneralBackend::global_init()
   anneal_t_s_ = 0.0;
   tracking_ = false;
   region_ = -1;
-  conf_update_ = cfg_.mushr.kidnap_detect;
-  conf_hist_.clear();
+  clear_confidence();
   last_stamp_ns_ = 0;
 }
 
@@ -216,8 +221,7 @@ void MushrPfGeneralBackend::seed_from_pose(
   anneal_t_s_ = 0.0;
   tracking_ = true;
   region_ = -1;
-  conf_update_ = cfg_.mushr.kidnap_detect;
-  conf_hist_.clear();
+  clear_confidence();
   last_stamp_ns_ = 0;
 }
 
@@ -227,7 +231,7 @@ void MushrPfGeneralBackend::reset()
   initialized_ = false;
   tracking_ = false;
   region_ = -1;
-  conf_hist_.clear();
+  clear_confidence();
   last_stamp_ns_ = 0;
 }
 
@@ -460,16 +464,19 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
     particles_[i].logw = lw[i];
   }
   const double lse = log_sum_exp(lw);
-  last_log_conf_ = lse - std::log(static_cast<double>(n_part));  // log mean(weights) before normalising
+  double sum_w2 = 0.0;
   for (size_t i = 0; i < n_part; ++i) {
     particles_[i].weight = std::exp(lw[i] - lse);
+    sum_w2 += particles_[i].weight * particles_[i].weight;
   }
+  last_timing_.n_eff = 1.0 / (sum_w2 * static_cast<double>(n_part));
   last_timing_.fill_ms = ms(t_fill0, t_cast0);
   last_timing_.raycast_ms = ms(t_cast0, t_cast1);
   last_timing_.weight_ms = ms(t_cast1, Clock::now());
   last_timing_.n_rays = n_part * n_samp;
   last_timing_.n_beams = n_samp;
-  last_timing_.log_conf_per_beam = last_log_conf_ / (squash_eff_ * static_cast<double>(n_samp));
+  last_timing_.log_conf_per_beam =
+    (lse - std::log(static_cast<double>(n_part))) / (squash_eff_ * static_cast<double>(n_samp));
 }
 
 void MushrPfGeneralBackend::resample()
@@ -573,8 +580,7 @@ void MushrPfGeneralBackend::start_regional()
   candidates_.clear();
   region_ = 0;
   region_round_ = 0;
-  conf_update_ = false;  // sensor_model.reset_confidence()
-  conf_hist_.clear();
+  clear_confidence();  // sensor_model.reset_confidence()
   anneal_t_s_ = 0.0;
   tracking_ = false;
   place_on_cells(regions_[0], static_cast<size_t>(std::max(1, cfg_.num_particles)));
@@ -612,8 +618,7 @@ void MushrPfGeneralBackend::regional_step()
   }
   region_ = -1;
   anneal_t_s_ = 0.0;  // the survivors start a fresh acquisition
-  conf_update_ = cfg_.mushr.kidnap_detect;
-  conf_hist_.clear();
+  clear_confidence();
   std::fprintf(stderr, "[mesh_pf] mushr PF: regional global localization done (%zu particles)\n", particles_.size());
 }
 
@@ -649,6 +654,7 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   }
   if (region_ >= 0) {
     regional_step();
+    last_timing_.found = false;
     last_timing_.relocalizing = region_ >= 0;
     last_timing_.localize_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -658,19 +664,25 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   resample();
   last_timing_.resample_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
 
-  if (conf_update_) {  // mushr: moving average (CONF_HISTORY_SIZE) of the mean weight; < 1e-20 -> kidnapped
-    conf_hist_.push_back(last_log_conf_);
-    while (static_cast<int>(conf_hist_.size()) > std::max(1, cfg_.mushr.conf_history)) {
-      conf_hist_.pop_front();
-    }
-    if (static_cast<int>(conf_hist_.size()) == std::max(1, cfg_.mushr.conf_history)) {
-      const std::vector<double> h(conf_hist_.begin(), conf_hist_.end());
-      const double avg = log_sum_exp(h) - std::log(static_cast<double>(h.size()));
-      if (avg / (squash_eff_ * static_cast<double>(last_beams_)) < cfg_.mushr.kidnap_log_conf_per_beam) {
+  // mushr: moving average (CONF_HISTORY_SIZE) of the fit; too low -> kidnapped
+  const size_t history = static_cast<size_t>(std::max(1, cfg_.mushr.conf_history));
+  conf_hist_.push_back(last_timing_.log_conf_per_beam);
+  if (conf_hist_.size() > history) {
+    conf_hist_.pop_front();
+  }
+  if (conf_hist_.size() == history) {
+    const double fit = std::accumulate(conf_hist_.begin(), conf_hist_.end(), 0.0) / static_cast<double>(history);
+    if (fit < cfg_.mushr.kidnap_log_conf_per_beam) {
+      lost_ = true;  // a wrong pose can fit well for a while, so a better fit alone does not end it
+      found_ = false;
+      if (cfg_.mushr.kidnap_detect) {
         start_regional();
       }
+    } else if (!lost_ && fit >= cfg_.mushr.found_log_conf_per_beam) {
+      found_ = true;
     }
   }
+  last_timing_.found = found_;
   last_timing_.relocalizing = region_ >= 0;
   last_timing_.localize_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return mean;

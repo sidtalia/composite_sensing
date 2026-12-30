@@ -263,11 +263,9 @@ std::string MeshPfNode::health() const
   if (t.relocalizing) {
     return "lost, searching the map";
   }
-  if (t.log_conf_per_beam < mushr_.kidnap_log_conf_per_beam) {  // the filter's own lost threshold
+  if (!t.found) {
     char text[96];
-    std::snprintf(
-      text, sizeof(text), "poor match to the map: %.2f per beam, limit %.2f", t.log_conf_per_beam,
-      mushr_.kidnap_log_conf_per_beam);
+    std::snprintf(text, sizeof(text), "not sure of its position: match to the map %.2f per beam", t.log_conf_per_beam);
     return text;
   }
   return "";
@@ -533,8 +531,8 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
   const std::vector<OdomStep> odom = lookup_odom_steps(rclcpp::Time(msg->header.stamp));
   auto pose = pf_.localize(cloud, odom);
   const auto t = pf_.last_timing();
-  if (t.relocalizing) {
-    map_odom_lp_.reset();  // the search's result is taken as is, then smoothed again
+  if (!t.found) {
+    map_odom_lp_.reset();  // the next good pose is taken as is, then smoothed again
   }
   RCLCPP_INFO_THROTTLE(
     get_logger(), *get_clock(), 2000,
@@ -546,7 +544,9 @@ void MeshPfNode::cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr m
   if (pose && pose->valid) {
     const rclcpp::Time stamp(msg->header.stamp);
     publish_pose(*pose, stamp);
-    publish_map_odom(*pose, stamp);
+    if (t.found) {
+      publish_map_odom(*pose, stamp);
+    }
   }
 }
 
