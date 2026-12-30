@@ -396,6 +396,114 @@ else()
     "Vulkan_FOUND=${Vulkan_FOUND} glslangValidator=${GLSLANG_VALIDATOR}")
 endif()
 
+# --- FCU node: MAVLink + EKF + low-level control + VESC + NTRIP (moved from hound_core) ---
+# The EKF, frame conversion and VESC sources are compiled from the sibling repos, not copied here.
+set(BUILD_FCU_CONTROL OFF)
+if(NOT DEFINED INERTIAL_NAV_SHIM)
+  set(INERTIAL_NAV_SHIM "${CMAKE_CURRENT_SOURCE_DIR}/../Inertial_nav_shim")
+endif()
+set(INERTIAL_NAV_ROS2 "${CMAKE_CURRENT_SOURCE_DIR}/../inertial_nav_ros2")
+set(VESC_DRIVER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../vesc_ros2/vesc_driver")
+if(EXISTS "${INERTIAL_NAV_SHIM}/nav_filter" AND EXISTS "${INERTIAL_NAV_ROS2}/src" AND EXISTS "${VESC_DRIVER_SRC}/src")
+  set(BUILD_FCU_CONTROL ON)
+  find_package(std_msgs REQUIRED)
+  find_package(vesc_msgs REQUIRED)
+  find_package(ackermann_msgs REQUIRED)
+  find_package(libmavconn REQUIRED)
+  find_package(tf2_geometry_msgs REQUIRED)
+  find_package(mavlink REQUIRED)
+  find_package(serial_driver REQUIRED)
+  find_package(io_context REQUIRED)
+  # vesc_interface uses Boost (bind, shared_ptr, crc, function).
+  find_package(Boost REQUIRED COMPONENTS system)
+  add_executable(hound_fcu_control_modular_node
+    src/fcu/hound_fcu_control_modular_main.cpp
+    src/fcu/hound_fcu_control_modular_node.cpp
+    src/fcu/mavlink_bridge.cpp
+    src/fcu/ekf_runner.cpp
+    src/fcu/ll_runner.cpp
+    src/fcu/vesc_runner.cpp
+    src/fcu/ntrip_runner.cpp
+    src/fcu/ll_controller_registry.cpp
+    src/fcu/pid.cpp
+    src/fcu/ackermann_ll_controller.cpp
+    src/fcu/holonomic_ll_controller.cpp
+    ${VESC_DRIVER_SRC}/src/vesc_interface.cpp
+    ${VESC_DRIVER_SRC}/src/vesc_packet.cpp
+    ${VESC_DRIVER_SRC}/src/vesc_packet_factory.cpp
+    ${INERTIAL_NAV_SHIM}/nav_filter/estimator_22states.cpp
+    ${INERTIAL_NAV_SHIM}/nav_filter/estimator_utilities.cpp
+    ${INERTIAL_NAV_SHIM}/nav_filter/ekf_time.cpp
+    ${INERTIAL_NAV_SHIM}/nav_filter/yaw_fusion.cpp
+    ${INERTIAL_NAV_SHIM}/nav_filter/wmt_shim.cpp
+    ${INERTIAL_NAV_ROS2}/src/frame_conversions.cpp
+  )
+  target_include_directories(hound_fcu_control_modular_node PRIVATE
+    ${INERTIAL_NAV_SHIM}/nav_filter
+    ${INERTIAL_NAV_ROS2}/include
+    ${VESC_DRIVER_SRC}/include
+    ${mavlink_INCLUDE_DIRS}
+  )
+  target_compile_definitions(hound_fcu_control_modular_node PRIVATE
+    NOMINMAX
+    BOOST_BIND_GLOBAL_PLACEHOLDERS
+  )
+  target_compile_options(hound_fcu_control_modular_node PRIVATE
+    -Wno-unused-parameter
+    -Wno-reorder
+    -Wno-class-memaccess
+  )
+  ament_target_dependencies(hound_fcu_control_modular_node
+    rclcpp
+    sensor_msgs
+    geometry_msgs
+    nav_msgs
+    diagnostic_msgs
+    std_msgs
+    vesc_msgs
+    ackermann_msgs
+    libmavconn
+    tf2
+    tf2_ros
+    tf2_geometry_msgs
+    serial_driver
+    io_context
+  )
+  target_link_libraries(hound_fcu_control_modular_node Boost::system)
+  target_compile_features(hound_fcu_control_modular_node PUBLIC cxx_std_17)
+
+  if(BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(test_pid_safety test/test_pid_safety.cpp)
+    target_compile_features(test_pid_safety PUBLIC cxx_std_17)
+    ament_target_dependencies(test_pid_safety rclcpp)
+
+    ament_add_gtest(test_holonomic_ll_controller
+      test/test_holonomic_ll_controller.cpp
+      src/fcu/holonomic_ll_controller.cpp
+      src/fcu/ll_controller_registry.cpp
+      src/fcu/mavlink_bridge.cpp
+    )
+    target_include_directories(test_holonomic_ll_controller PRIVATE ${mavlink_INCLUDE_DIRS})
+    target_compile_features(test_holonomic_ll_controller PUBLIC cxx_std_17)
+    target_compile_definitions(test_holonomic_ll_controller PRIVATE NOMINMAX)
+    ament_target_dependencies(test_holonomic_ll_controller
+      rclcpp
+      sensor_msgs
+      geometry_msgs
+      nav_msgs
+      diagnostic_msgs
+      std_msgs
+      libmavconn
+      tf2
+      tf2_geometry_msgs
+    )
+  endif()
+else()
+  message(WARNING
+    "hound_fcu_control DISABLED (need Inertial_nav_shim, inertial_nav_ros2 and vesc_ros2 next to this package).")
+endif()
+
 install(TARGETS
   stereo_composite_node
   stereo_composite_modular_node
@@ -408,6 +516,11 @@ if(BUILD_LIDAR_MESH_COMPOSITE)
 endif()
 if(BUILD_MESH_PF)
   install(TARGETS mesh_pf_node
+    DESTINATION lib/${PROJECT_NAME}
+  )
+endif()
+if(BUILD_FCU_CONTROL)
+  install(TARGETS hound_fcu_control_modular_node
     DESTINATION lib/${PROJECT_NAME}
   )
 endif()

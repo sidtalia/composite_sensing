@@ -6,6 +6,7 @@
   <description>
     Composite sensing: stereo+cuVSLAM and lidar SDK composite (in-process deskew).
     Mesh particle filter (mesh_pf_node, mesh_pf_dora): mushr PF, Vulkan ray query.
+    FCU node (hound_fcu_control_modular_node): MAVLink, EKF, low-level control, VESC, NTRIP.
   </description>
   <maintainer email="hound@todo.todo">hound</maintainer>
   <license>Apache-2.0</license>
@@ -25,11 +26,20 @@
   <depend>std_srvs</depend>
   <depend>std_msgs</depend>
   <depend>diagnostic_msgs</depend>
+  <depend>vesc_msgs</depend>
+  <depend>ackermann_msgs</depend>
+  <depend>libmavconn</depend>
+  <depend>mavlink</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>serial_driver</depend>
+  <depend>io_context</depend>
   <depend>librealsense2</depend>
   <depend>libopencv-dev</depend>
   <build_depend>assimp</build_depend>
 
   <exec_depend>rclpy</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
