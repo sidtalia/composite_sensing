@@ -185,6 +185,12 @@ void StereoCompositeModularNode::declare_params()
   color_sync_role_ = declare_parameter<std::string>("color_sync_role", "standalone");
   color_sync_shm_name_ = declare_parameter<std::string>("color_sync_shm_name", "");
   enable_depth_ = declare_parameter<bool>("enable_depth", false);
+  depth_backend_ = declare_parameter<std::string>("depth_backend", "native");
+  nn_depth_hz_ = declare_parameter<double>("nn_depth_hz", 0.0);
+  if (depth_backend_ != "native" && depth_backend_ != "ess" && depth_backend_ != "ffs") {
+    throw std::runtime_error(
+      "depth_backend must be 'native', 'ess', or 'ffs' (got " + depth_backend_ + ")");
+  }
   align_depth_ = declare_parameter<bool>("align_depth", true);
   depth_width_ = declare_parameter<int>("depth_width", 640);
   depth_height_ = declare_parameter<int>("depth_height", 360);
@@ -324,6 +330,31 @@ void StereoCompositeModularNode::start_pipeline()
         "color undistort skipped for %s (no usable D); publishing factory color",
         camera_name_.c_str());
     }
+  }
+
+  if (depth_backend_ == "ess" || depth_backend_ == "ffs") {
+    const StereoCalibration cal = camera_->stereo_calibration();
+    shm_fx_ = cal.left.fx;
+    shm_fy_ = cal.left.fy;
+    shm_cx_ = cal.left.cx;
+    shm_cy_ = cal.left.cy;
+    const float tx = cal.right_translation[0];
+    const float ty = cal.right_translation[1];
+    const float tz = cal.right_translation[2];
+    shm_baseline_m_ = std::sqrt(tx * tx + ty * ty + tz * tz);
+    if (nn_depth_hz_ <= 0.0) {
+      nn_depth_hz_ = 30.0;
+    }
+    if (!(shm_fx_ > 0.f) || !(shm_baseline_m_ > 0.f)) {
+      throw std::runtime_error("ESS needs left fx and a stereo baseline from calibration");
+    }
+    if (!stereo_shm_.create(stereo_shm_name(camera_name_))) {
+      throw std::runtime_error("stereo shm create failed for " + camera_name_);
+    }
+    RCLCPP_INFO(
+      get_logger(),
+      "ESS shm %s fx=%.2f baseline=%.4f m nn_depth_hz=%.1f (IR still feeds cuVSLAM every frame)",
+      stereo_shm_name(camera_name_).c_str(), shm_fx_, shm_baseline_m_, nn_depth_hz_);
   }
 
   if (enable_vslam_) {
@@ -596,6 +627,25 @@ void StereoCompositeModularNode::capture_loop()
     }
 
     const int64_t timestamp_ns = stereo.timestamp_ns;
+    if ((depth_backend_ == "ess" || depth_backend_ == "ffs") &&
+      stereo.left_pixels && stereo.right_pixels)
+    {
+      const int64_t ros_ns =
+        (camera_backend_ == "dataset" && timestamp_ns > 0)
+        ? timestamp_ns
+        : this->get_clock()->now().nanoseconds();
+      if (!stereo_shm_.write(
+          stereo.left_pixels, stereo.right_pixels,
+          stereo.width, stereo.height, stereo.stride,
+          timestamp_ns, ros_ns, static_cast<uint64_t>(frame_id),
+          shm_fx_, shm_fy_, shm_cx_, shm_cy_, shm_baseline_m_,
+          static_cast<float>(nn_depth_hz_)))
+      {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "stereo shm write failed (%dx%d)", stereo.width, stereo.height);
+      }
+    }
 
     if (prev_ts >= 0 && (timestamp_ns - prev_ts) > kJitterWarnNs) {
       RCLCPP_WARN_THROTTLE(

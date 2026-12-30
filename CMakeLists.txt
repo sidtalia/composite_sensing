@@ -126,6 +126,51 @@ target_link_libraries(stereo_composite_modular_node
 )
 target_compile_features(stereo_composite_modular_node PUBLIC cxx_std_17)
 
+find_library(NVINFER_LIB nvinfer)
+find_library(NVINFER_PLUGIN_LIB nvinfer_plugin)
+find_library(CUDART_LIB cudart PATHS /usr/local/cuda/lib64 /usr/local/cuda/targets/aarch64-linux/lib)
+find_path(CUDA_INCLUDE_DIR cuda_runtime.h PATHS /usr/local/cuda/include)
+if(NOT NVINFER_LIB OR NOT NVINFER_PLUGIN_LIB OR NOT CUDART_LIB OR NOT CUDA_INCLUDE_DIR)
+  message(FATAL_ERROR
+    "ESS depth needs libnvinfer, libcudart, and cuda_runtime.h. "
+    "Install TensorRT and CUDA. Refusing to build without them.")
+endif()
+message(STATUS "ESS TensorRT: ${NVINFER_LIB}")
+
+add_library(ess_depth_backend STATIC src/ess_depth_backend.cpp src/ffs_depth_backend.cpp)
+target_include_directories(ess_depth_backend PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  ${CUDA_INCLUDE_DIR}
+  ${OpenCV_INCLUDE_DIRS}
+)
+target_link_libraries(ess_depth_backend PUBLIC
+  ${NVINFER_LIB}
+  ${NVINFER_PLUGIN_LIB}
+  ${CUDART_LIB}
+  ${OpenCV_LIBS}
+  dl
+)
+target_compile_features(ess_depth_backend PUBLIC cxx_std_17)
+
+add_executable(ess_depth_node src/ess_depth_node.cpp)
+ament_target_dependencies(ess_depth_node rclcpp sensor_msgs)
+target_link_libraries(ess_depth_node ess_depth_backend)
+target_compile_features(ess_depth_node PUBLIC cxx_std_17)
+
+add_executable(ess_bench src/ess_bench.cpp)
+target_link_libraries(ess_bench ess_depth_backend)
+target_compile_features(ess_bench PUBLIC cxx_std_17)
+
+add_executable(depth_cloud_node src/depth_cloud_node.cpp)
+ament_target_dependencies(depth_cloud_node rclcpp sensor_msgs tf2 tf2_ros)
+target_compile_features(depth_cloud_node PUBLIC cxx_std_17)
+
+add_executable(test_stereo_depth src/test_stereo_depth.cpp)
+target_include_directories(test_stereo_depth PRIVATE include)
+target_compile_features(test_stereo_depth PRIVATE cxx_std_17)
+find_package(Threads REQUIRED)
+target_link_libraries(test_stereo_depth Threads::Threads)
+
 # --- Lidar composite (SDK + static TF + FAST-LIO) --------------------
 set(BUILD_LIDAR_MESH_COMPOSITE OFF)
 if(EXISTS "${UNITREE_SDK_LIB}")
@@ -507,6 +552,9 @@ endif()
 install(TARGETS
   stereo_composite_node
   stereo_composite_modular_node
+  ess_depth_node
+  ess_bench
+  depth_cloud_node
   DESTINATION lib/${PROJECT_NAME}
 )
 if(BUILD_LIDAR_MESH_COMPOSITE)

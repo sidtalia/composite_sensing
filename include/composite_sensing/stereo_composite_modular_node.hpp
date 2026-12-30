@@ -19,6 +19,7 @@
 #include <tf2_ros/transform_broadcaster.h>
 
 #include "composite_sensing/camera_device.hpp"
+#include "composite_sensing/stereo_pair_shm.hpp"
 #include "composite_sensing/color_sync_shm.hpp"
 #include "composite_sensing/color_undistort.hpp"
 #include "composite_sensing/dataset_camera_device.hpp"
@@ -100,6 +101,9 @@ private:
   int color_fps_{30};
   double color_publish_fps_{15.0};
   bool enable_depth_{false};
+  /** ``native`` (RealSense/dataset depth) or ``ess`` (also publish stereo pairs for ESS). */
+  std::string depth_backend_{"native"};
+  double nn_depth_hz_{0.0};
   bool align_depth_{true};
   int depth_width_{640};
   int depth_height_{360};
@@ -163,6 +167,12 @@ private:
   std::string depth_optical_frame_;
 
   std::unique_ptr<CameraDevice> camera_;
+  StereoPairShm stereo_shm_;
+  float shm_fx_{0.f};
+  float shm_fy_{0.f};
+  float shm_cx_{0.f};
+  float shm_cy_{0.f};
+  float shm_baseline_m_{0.f};
   DatasetCameraDevice * dataset_camera_{nullptr};  // non-owning, when backend=dataset
   std::unique_ptr<VslamBackend> vslam_;
 
