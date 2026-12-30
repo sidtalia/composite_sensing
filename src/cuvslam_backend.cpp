@@ -108,6 +108,9 @@ std::optional<PoseOptical> CuvslamBackend::track(const StereoFrame & stereo)
     pose.translation[0], pose.translation[1], pose.translation[2]};
   out.rotation = {
     pose.rotation[0], pose.rotation[1], pose.rotation[2], pose.rotation[3]};
+  const auto & vo = estimate.world_from_rig->pose;
+  out.vo_translation = {vo.translation[0], vo.translation[1], vo.translation[2]};
+  out.vo_rotation = {vo.rotation[0], vo.rotation[1], vo.rotation[2], vo.rotation[3]};
   // Slam::Track returns Pose only; keep VO covariance from world_from_rig.
   const auto & cov = estimate.world_from_rig->covariance;
   for (size_t i = 0; i < 36; ++i) {

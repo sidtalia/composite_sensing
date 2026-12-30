@@ -52,6 +52,7 @@ private:
     cuvslam::Pose pose{};
     std::array<float, 36> pose_covariance{};
     bool has_pose_covariance{false};
+    geometry_msgs::msg::TwistWithCovariance twist;
 
     // Latest stereo frameset (IR ± depth) for depth worker.
     bool has_stereo{false};
@@ -74,7 +75,7 @@ private:
   void depth_worker();
   void publish_odom_tf(
     const rclcpp::Time & stamp, const cuvslam::Pose & pose,
-    const float * cov_cuv, bool has_cov);
+    const float * cov_cuv, bool has_cov, const geometry_msgs::msg::TwistWithCovariance & twist);
 
   // Params (startup-only)
   std::string serial_number_;
@@ -140,8 +141,6 @@ private:
   std::thread depth_thread_;
 
   // Finite-diff twist state (odom worker)
-  std::array<double, 3> prev_t_flu_{{0, 0, 0}};
-  rclcpp::Time prev_stamp_{0, 0, RCL_ROS_TIME};
 };
 
 }  // namespace composite_sensing

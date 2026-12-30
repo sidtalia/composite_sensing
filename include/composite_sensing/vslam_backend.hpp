@@ -14,6 +14,9 @@ struct PoseOptical {
   /** Raw cuVSLAM 6×6, row-major [rx,ry,rz,x,y,z] in the optical frame. */
   std::array<float, 36> covariance{};
   bool has_covariance{false};
+  /** VO pose of the same frame, optical frame: no loop-closure jumps. The covariance above belongs to it. */
+  std::array<float, 3> vo_translation{0.f, 0.f, 0.f};
+  std::array<float, 4> vo_rotation{0.f, 0.f, 0.f, 1.f};
 };
 
 struct VslamConfig {

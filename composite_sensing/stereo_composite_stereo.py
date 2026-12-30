@@ -177,8 +177,9 @@ class RosOdomPublisher:
             f"(RELIABLE, optical→FLU)"
         )
 
-    def publish(self, stamp_ns: int, pose) -> None:
+    def publish(self, stamp_ns: int, pose, vo_pose) -> None:
         from builtin_interfaces.msg import Time
+        from scipy.spatial.transform import Rotation
 
         t, q = optical_pose_to_ros_flu(pose)
 
@@ -198,15 +199,19 @@ class RosOdomPublisher:
         odom.pose.pose.orientation.z = float(q[2])
         odom.pose.pose.orientation.w = float(q[3])
 
-        # Finite-difference twist in odom (FLU) frame.
-        if self._prev_t is not None and self._prev_stamp_ns is not None:
-            dt = (stamp_ns - self._prev_stamp_ns) * 1e-9
-            if dt > 1e-6:
-                v = (t - self._prev_t) / dt
+        # Twist from the VO pose (no loop-closure jumps), in body frame (child_frame_id).
+        # shortcut: covariance left unknown here, the C++ nodes fill it (vo_twist.hpp).
+        odom.twist.covariance[0] = -1.0
+        vo_t = None
+        if vo_pose is not None:
+            vo_t, vo_q = optical_pose_to_ros_flu(vo_pose)
+            if self._prev_t is not None and stamp_ns > self._prev_stamp_ns:
+                dt = (stamp_ns - self._prev_stamp_ns) * 1e-9
+                v = Rotation.from_quat(vo_q).inv().apply((vo_t - self._prev_t) / dt)
                 odom.twist.twist.linear.x = float(v[0])
                 odom.twist.twist.linear.y = float(v[1])
                 odom.twist.twist.linear.z = float(v[2])
-        self._prev_t = t.copy()
+        self._prev_t = vo_t
         self._prev_stamp_ns = stamp_ns
 
         self.odom_pub.publish(odom)
@@ -350,7 +355,8 @@ def main(argv=None) -> int:
             stamps.append(now)
 
             if ros_pub is not None:
-                ros_pub.publish(timestamp, pose)
+                vo = odom_pose_estimate and odom_pose_estimate.world_from_rig
+                ros_pub.publish(timestamp, pose, vo.pose if vo else None)
                 ros_pub.spin_once()
 
             if now - last_print >= PRINT_EVERY_S:

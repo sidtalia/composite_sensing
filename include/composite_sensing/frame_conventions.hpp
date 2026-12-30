@@ -118,6 +118,15 @@ inline void optical_pose_to_ros_flu(
   rotation_matrix_to_quat_xyzw(R_wl, q_flu_xyzw);
 }
 
+/** World-frame vector → body frame, for a body whose world attitude is q (xyzw). */
+inline std::array<double, 3> world_to_body(const std::array<double, 4> & q_xyzw, const std::array<double, 3> & v)
+{
+  std::array<double, 9> R{};
+  quat_xyzw_to_rotation_matrix(q_xyzw, R);
+  return {R[0] * v[0] + R[3] * v[1] + R[6] * v[2], R[1] * v[0] + R[4] * v[1] + R[7] * v[2],
+    R[2] * v[0] + R[5] * v[1] + R[8] * v[2]};
+}
+
 /** Fixed TF rotation: FLU body frame → optical frame (same origin). */
 inline void flu_to_optical_quat(std::array<double, 4> & q_xyzw)
 {
@@ -179,6 +188,20 @@ inline void world_sensor_to_world_body(
   t_wb[1] = t_ws[1] + delta[1];
   t_wb[2] = t_ws[2] + delta[2];
   rotation_matrix_to_quat_xyzw(R_wb, q_wb);
+}
+
+/** cuVSLAM world←optical pose → published odom←body (or odom←camera_link without a mount). */
+inline void optical_pose_to_ros_body(
+  const cuvslam::Pose & pose, bool apply_body_mount,
+  const std::array<double, 9> & R_bs, const std::array<double, 3> & t_bs,
+  std::array<double, 3> & t, std::array<double, 4> & q)
+{
+  optical_pose_to_ros_flu(pose, t, q);
+  if (apply_body_mount) {
+    const auto t_ws = t;
+    const auto q_ws = q;
+    world_sensor_to_world_body(t_ws, q_ws, R_bs, t_bs, t, q);
+  }
 }
 
 /** 6×6 row-major multiply: C = A * B. */

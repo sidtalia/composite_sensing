@@ -10,6 +10,7 @@
 #include "composite_sensing/camera_info_utils.hpp"
 #include "composite_sensing/cuvslam_tracker.hpp"
 #include "composite_sensing/frame_conventions.hpp"
+#include "composite_sensing/vo_twist.hpp"
 
 namespace composite_sensing {
 namespace {
@@ -273,6 +274,7 @@ void StereoCompositeNode::capture_loop()
   int frame_id = 0;
   int64_t prev_ts = -1;
   int64_t last_track_ts = -1;
+  PoseTwist pose_twist;
   constexpr int64_t kJitterWarnNs = 75LL * 1000000LL;
 
   double sum_vo_ms = 0.0;
@@ -449,6 +451,7 @@ void StereoCompositeNode::capture_loop()
     } catch (const std::exception & e) {
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), 2000, "Odometry::Track failed: %s", e.what());
+      pose_twist.reset();
       continue;
     }
     const double vo_ms = log_timing
@@ -459,6 +462,7 @@ void StereoCompositeNode::capture_loop()
     if (!estimate.world_from_rig.has_value()) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "pose tracking not valid");
+      pose_twist.reset();
       continue;
     }
 
@@ -471,6 +475,14 @@ void StereoCompositeNode::capture_loop()
         pose_cov[i] = cov.data()[i];
       }
       has_pose_cov = true;
+    }
+    geometry_msgs::msg::TwistWithCovariance twist;
+    {
+      std::array<double, 3> t{};
+      std::array<double, 4> q{};
+      optical_pose_to_ros_body(pose, apply_body_mount_, R_body_sensor_, t_body_sensor_, t, q);  // VO pose here
+      const Eigen::Matrix3d cov = vo_position_cov(pose, pose_cov.data(), t);
+      twist = pose_twist.update(t, q, timestamp_ns, &cov);
     }
     double slam_ms = 0.0;
     try {
@@ -555,6 +567,7 @@ void StereoCompositeNode::capture_loop()
     {
       std::lock_guard<std::mutex> lock(slot_.mu);
       slot_.pose = pose;
+      slot_.twist = twist;
       slot_.pose_covariance = pose_cov;
       slot_.has_pose_covariance = has_pose_cov;
       slot_.ros_stamp = this->get_clock()->now();
@@ -575,19 +588,11 @@ void StereoCompositeNode::capture_loop()
 
 void StereoCompositeNode::publish_odom_tf(
   const rclcpp::Time & stamp, const cuvslam::Pose & pose,
-  const float * cov_cuv, bool has_cov)
+  const float * cov_cuv, bool has_cov, const geometry_msgs::msg::TwistWithCovariance & twist)
 {
   std::array<double, 3> t{};
   std::array<double, 4> q{};
-  optical_pose_to_ros_flu(pose, t, q);
-  if (apply_body_mount_) {
-    std::array<double, 3> t_body{};
-    std::array<double, 4> q_body{};
-    world_sensor_to_world_body(
-      t, q, R_body_sensor_, t_body_sensor_, t_body, q_body);
-    t = t_body;
-    q = q_body;
-  }
+  optical_pose_to_ros_body(pose, apply_body_mount_, R_body_sensor_, t_body_sensor_, t, q);
 
   nav_msgs::msg::Odometry odom;
   odom.header.stamp = stamp;
@@ -608,18 +613,7 @@ void StereoCompositeNode::publish_odom_tf(
   } else {
     odom.pose.covariance[0] = -1.0;
   }
-  odom.twist.covariance[0] = -1.0;
-
-  if (prev_stamp_.nanoseconds() > 0) {
-    const double dt = (stamp - prev_stamp_).seconds();
-    if (dt > 1e-6) {
-      odom.twist.twist.linear.x = (t[0] - prev_t_flu_[0]) / dt;
-      odom.twist.twist.linear.y = (t[1] - prev_t_flu_[1]) / dt;
-      odom.twist.twist.linear.z = (t[2] - prev_t_flu_[2]) / dt;
-    }
-  }
-  prev_t_flu_ = t;
-  prev_stamp_ = stamp;
+  odom.twist = twist;
   odom_pub_->publish(odom);
 
   if (!publish_odom_tf_) {
@@ -646,6 +640,7 @@ void StereoCompositeNode::odom_worker()
     cuvslam::Pose pose;
     std::array<float, 36> pose_cov{};
     bool has_pose_cov = false;
+    geometry_msgs::msg::TwistWithCovariance twist;
     rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
     {
       std::unique_lock<std::mutex> lock(slot_.mu);
@@ -660,11 +655,12 @@ void StereoCompositeNode::odom_worker()
       }
       last_seq = slot_.pose_seq;
       pose = slot_.pose;
+      twist = slot_.twist;
       pose_cov = slot_.pose_covariance;
       has_pose_cov = slot_.has_pose_covariance;
       stamp = slot_.ros_stamp;
     }
-    publish_odom_tf(stamp, pose, has_pose_cov ? pose_cov.data() : nullptr, has_pose_cov);
+    publish_odom_tf(stamp, pose, has_pose_cov ? pose_cov.data() : nullptr, has_pose_cov, twist);
   }
 }
 

@@ -84,10 +84,18 @@ ament_target_dependencies(stereo_composite_node
   tf2_ros
 )
 target_link_libraries(stereo_composite_node
+  Eigen3::Eigen
   ${realsense2_LIBRARY}
   ${CUVSLAM_LIB}
 )
 target_compile_features(stereo_composite_node PUBLIC cxx_std_17)
+
+# Self-check of the VO twist and its covariance (not installed): exit 0 = pass.
+add_executable(vo_twist_self_check src/vo_twist_self_check.cpp)
+target_include_directories(vo_twist_self_check PRIVATE include ${CUVSLAM_INCLUDE_DIR})
+ament_target_dependencies(vo_twist_self_check geometry_msgs)
+target_link_libraries(vo_twist_self_check Eigen3::Eigen)
+target_compile_features(vo_twist_self_check PRIVATE cxx_std_17)
 
 add_executable(stereo_composite_modular_node
   src/stereo_composite_modular_main.cpp
@@ -111,6 +119,7 @@ ament_target_dependencies(stereo_composite_modular_node
   tf2_ros
 )
 target_link_libraries(stereo_composite_modular_node
+  Eigen3::Eigen
   ${realsense2_LIBRARY}
   ${CUVSLAM_LIB}
   ${OpenCV_LIBS}

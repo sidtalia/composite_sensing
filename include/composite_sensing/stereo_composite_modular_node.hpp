@@ -49,6 +49,7 @@ private:
     uint64_t pose_seq{0};
     rclcpp::Time ros_stamp{0, 0, RCL_ROS_TIME};
     PoseOptical pose{};
+    geometry_msgs::msg::TwistWithCovariance twist;
     bool has_gt{false};
     PoseOptical gt_pose{};
 
@@ -68,7 +69,8 @@ private:
   void odom_worker();
   void color_worker();
   void depth_worker();
-  void publish_odom_tf(const rclcpp::Time & stamp, const PoseOptical & pose);
+  void publish_odom_tf(
+    const rclcpp::Time & stamp, const PoseOptical & pose, const geometry_msgs::msg::TwistWithCovariance & twist);
   void publish_gt_odom(const rclcpp::Time & stamp, const PoseOptical & pose);
   void publish_color_slot(sensor_msgs::msg::Image img, const rclcpp::Time & stamp);
 
@@ -171,8 +173,6 @@ private:
   std::thread color_thread_;
   std::thread depth_thread_;
 
-  std::array<double, 3> prev_t_flu_{{0, 0, 0}};
-  rclcpp::Time prev_stamp_{0, 0, RCL_ROS_TIME};
 };
 
 }  // namespace composite_sensing

@@ -14,6 +14,7 @@
 #include "composite_sensing/cuvslam_backend.hpp"
 #include "composite_sensing/dataset_camera_device.hpp"
 #include "composite_sensing/frame_conventions.hpp"
+#include "composite_sensing/vo_twist.hpp"
 #include "composite_sensing/realsense_camera_device.hpp"
 
 namespace composite_sensing {
@@ -369,6 +370,7 @@ void StereoCompositeModularNode::capture_loop()
   int frame_id = 0;
   int64_t prev_ts = -1;
   int64_t last_track_ts = -1;
+  PoseTwist pose_twist;
   constexpr int64_t kJitterWarnNs = 75LL * 1000000LL;
 
   double sum_vo_ms = 0.0;
@@ -673,6 +675,7 @@ void StereoCompositeModularNode::capture_loop()
     } catch (const std::exception & e) {
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), 2000, "pose update failed: %s", e.what());
+      pose_twist.reset();
       continue;
     }
 
@@ -693,6 +696,7 @@ void StereoCompositeModularNode::capture_loop()
     last_track_ts = timestamp_ns;
 
     if (!pose_opt.has_value()) {
+      pose_twist.reset();
       if (enable_depth_) {
         std::lock_guard<std::mutex> lock(slot_.mu);
         slot_.stereo_stamp = this->get_clock()->now();
@@ -770,6 +774,28 @@ void StereoCompositeModularNode::capture_loop()
       }
     }
 
+    // Every tracked frame, also the ones odom_stride drops: the VO covariance is for one frame step.
+    geometry_msgs::msg::TwistWithCovariance twist;
+    {
+      std::array<double, 3> t{};
+      std::array<double, 4> q{};
+      if (odom_source_ == "gt") {
+        std::copy(pose_opt->translation.begin(), pose_opt->translation.end(), t.begin());
+        std::copy(pose_opt->rotation.begin(), pose_opt->rotation.end(), q.begin());
+        twist = pose_twist.update(t, q, timestamp_ns, nullptr);
+      } else {
+        PoseOptical vo = *pose_opt;
+        if (vo.has_covariance) {
+          vo.translation = vo.vo_translation;
+          vo.rotation = vo.vo_rotation;
+        }
+        const cuvslam::Pose vo_pose = pose_optical_to_cuvslam(vo);
+        optical_pose_to_ros_body(vo_pose, apply_body_mount_, R_body_sensor_, t_body_sensor_, t, q);
+        const Eigen::Matrix3d cov = vo_position_cov(vo_pose, vo.covariance.data(), t);
+        twist = pose_twist.update(t, q, timestamp_ns, vo.has_covariance ? &cov : nullptr);
+      }
+    }
+
     const bool publish_this_odom =
       (odom_stride <= 1) || ((++odom_keep_n % odom_stride) == 0);
     rclcpp::Time ros_stamp{0, 0, RCL_ROS_TIME};
@@ -785,6 +811,7 @@ void StereoCompositeModularNode::capture_loop()
       }
       if (publish_this_odom) {
         slot_.pose = *pose_opt;
+        slot_.twist = twist;
         slot_.ros_stamp = ros_stamp;
         slot_.has_pose = true;
         ++slot_.pose_seq;
@@ -809,7 +836,8 @@ void StereoCompositeModularNode::capture_loop()
 }
 
 void StereoCompositeModularNode::publish_odom_tf(
-  const rclcpp::Time & stamp, const PoseOptical & pose_opt)
+  const rclcpp::Time & stamp, const PoseOptical & pose_opt,
+  const geometry_msgs::msg::TwistWithCovariance & twist)
 {
   std::array<double, 3> t{};
   std::array<double, 4> q{};
@@ -828,15 +856,7 @@ void StereoCompositeModularNode::publish_odom_tf(
       static_cast<double>(pose_opt.rotation[3])};
   } else {
     const cuvslam::Pose pose = pose_optical_to_cuvslam(pose_opt);
-    optical_pose_to_ros_flu(pose, t, q);
-    if (apply_body_mount_) {
-      std::array<double, 3> t_body{};
-      std::array<double, 4> q_body{};
-      world_sensor_to_world_body(
-        t, q, R_body_sensor_, t_body_sensor_, t_body, q_body);
-      t = t_body;
-      q = q_body;
-    }
+    optical_pose_to_ros_body(pose, apply_body_mount_, R_body_sensor_, t_body_sensor_, t, q);
   }
 
   nav_msgs::msg::Odometry odom;
@@ -858,18 +878,7 @@ void StereoCompositeModularNode::publish_odom_tf(
   } else {
     odom.pose.covariance[0] = -1.0;
   }
-  odom.twist.covariance[0] = -1.0;
-
-  if (prev_stamp_.nanoseconds() > 0) {
-    const double dt = (stamp - prev_stamp_).seconds();
-    if (dt > 1e-6) {
-      odom.twist.twist.linear.x = (t[0] - prev_t_flu_[0]) / dt;
-      odom.twist.twist.linear.y = (t[1] - prev_t_flu_[1]) / dt;
-      odom.twist.twist.linear.z = (t[2] - prev_t_flu_[2]) / dt;
-    }
-  }
-  prev_t_flu_ = t;
-  prev_stamp_ = stamp;
+  odom.twist = twist;
   odom_pub_->publish(odom);
 
   if (!publish_odom_tf_) {
@@ -918,6 +927,7 @@ void StereoCompositeModularNode::odom_worker()
   while (running_ && rclcpp::ok()) {
     PoseOptical pose;
     PoseOptical gt_pose;
+    geometry_msgs::msg::TwistWithCovariance twist;
     bool has_gt = false;
     rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
     {
@@ -933,13 +943,14 @@ void StereoCompositeModularNode::odom_worker()
       }
       last_seq = slot_.pose_seq;
       pose = slot_.pose;
+      twist = slot_.twist;
       stamp = slot_.ros_stamp;
       has_gt = slot_.has_gt;
       if (has_gt) {
         gt_pose = slot_.gt_pose;
       }
     }
-    publish_odom_tf(stamp, pose);
+    publish_odom_tf(stamp, pose, twist);
     if (has_gt) {
       publish_gt_odom(stamp, gt_pose);
     }
