@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include "composite_sensing/timings.hpp"
 
 namespace composite_sensing::fcu
 {
@@ -609,6 +610,7 @@ void HoundFcuControlModularNode::aux_loop()
     }
 
     const auto elapsed = std::chrono::steady_clock::now() - t0;
+    hound_mapping::Timings::get().add("10 Hz sender", std::chrono::duration<double, std::milli>(elapsed).count());
     if (elapsed < period) {
       std::this_thread::sleep_for(period - elapsed);
     }
@@ -617,6 +619,7 @@ void HoundFcuControlModularNode::aux_loop()
 
 void HoundFcuControlModularNode::ros_edge_timer()
 {
+  const hound_mapping::Timed timed("50 Hz sender");
   if (ntrip_enabled_ && bridge_) {
     std::vector<uint8_t> frame;
     int drained = 0;

@@ -38,6 +38,8 @@ assert source(got["nav_manager"], "local_map") == "map/local_map"
 assert source(got["nav_manager"], "control_state") == "fcu/control_state"
 assert got["nav_manager"]["inputs"]["tick"] == "dora/timer/millis/20"
 assert source(got["ros_bridge"], "nav_path") == "nav_manager/path"
+assert {k for k in got["op"]["inputs"] if k.startswith("health_")} == {f"health_{n}" for n in (
+    "lidar", "fcu", "pf", "map", "nav_mission", "nav_manager", "nav_planner", "nav_controller")}
 got = flow({i: n for i, n in nodes.items() if i not in ("op", "pf")})
 assert "goal" not in got["nav_mission"]["inputs"] and "map_odom" not in got["nav_mission"]["inputs"]
 assert "ekf_reset" not in got["fcu"]["inputs"]

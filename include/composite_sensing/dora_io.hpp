@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <ackermann_msgs/msg/ackermann_drive_stamped.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -319,6 +320,41 @@ inline void dora_decode(const dm::Message & m, sensor_msgs::msg::NavSatFix & msg
   msg.status.service = b.has("service") ? static_cast<uint16_t>(b["service"].i64()) : 0;
   read_f64s(b, "covariance", msg.position_covariance.data(), 9);
   msg.position_covariance_type = b.has("covariance_type") ? static_cast<uint8_t>(b["covariance_type"].i64()) : 0;
+}
+
+/** Health and diagnostics. hardware_id is not sent. */
+inline dm::ArrPtr dora_encode(const diagnostic_msgs::msg::DiagnosticArray & m, const std::string & topic, bool)
+{
+  auto f = dora_head(m.header, topic);
+  std::vector<dm::ArrPtr> status;
+  for (const auto & s : m.status) {
+    std::vector<std::pair<std::string, std::string>> values;
+    for (const auto & kv : s.values) {
+      values.emplace_back(kv.key, kv.value);
+    }
+    status.push_back(dm::arr_status(s.name, s.level, s.message, values));
+  }
+  f.push_back({"status", dm::arr_list(status)});
+  return dm::encode("diagnostics", f);
+}
+inline void dora_decode(const dm::Message & m, diagnostic_msgs::msg::DiagnosticArray & msg)
+{
+  expect(m, "diagnostics");
+  dora_head(m.body, msg.header);
+  const auto status = m.body["status"];
+  msg.status.resize(status.list_size());
+  for (size_t i = 0; i < msg.status.size(); ++i) {
+    const auto s = status.at(i);
+    msg.status[i].name = s["name"].str();
+    msg.status[i].level = static_cast<uint8_t>(s["level"].i64());
+    msg.status[i].message = s["message"].str();
+    const auto values = s["values"];
+    msg.status[i].values.resize(values.list_size());
+    for (size_t k = 0; k < msg.status[i].values.size(); ++k) {
+      msg.status[i].values[k].key = values.at(k)["key"].str();
+      msg.status[i].values[k].value = values.at(k)["value"].str();
+    }
+  }
 }
 
 /** The FCU node's control state. The layout's labels are not sent. */

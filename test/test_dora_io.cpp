@@ -5,6 +5,7 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 
 #include "composite_sensing/fake_sensor.hpp"
+#include "composite_sensing/timings.hpp"
 
 using namespace composite_sensing;
 
@@ -88,11 +89,29 @@ int main()
   g.position_covariance_type = 2;
   round_trip(g, "gps_fix");
 
-  diagnostic_msgs::msg::DiagnosticArray d;  // no own format: CDR
+  using hound_mapping::Timings;
+  for (int k = 1; k <= 100; ++k) {
+    Timings::get().add("part", k);
+  }
+  check(Timings::get().values()[0].second == "p50 51.000 p95 95.000 n 100", "p50 and p95 of 1 to 100");
+  for (int k = 0; k < 500; ++k) {
+    Timings::get().add("part", 7);
+  }
+  check(Timings::get().values()[0].second == "p50 7.000 p95 7.000 n 600", "only the last 500 runs count");
+
+  diagnostic_msgs::msg::DiagnosticArray d;
   d.header = header();
+  round_trip(d, "diagnostics without a status");
   d.status.resize(2);
+  d.status[1].name = "node";
+  d.status[1].level = 2;
   d.status[1].message = "words";
-  round_trip(d, "any other ROS message");
+  d.status[1].values.resize(2);
+  d.status[1].values[0].key = Timings::get().values()[0].first;
+  d.status[1].values[0].value = Timings::get().values()[0].second;
+  round_trip(d, "diagnostics");
+
+  round_trip(header(), "any other ROS message");  // no own format: CDR
 
   sensor_msgs::msg::PointCloud2 c;
   c.header = header();

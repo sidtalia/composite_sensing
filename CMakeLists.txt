@@ -59,7 +59,7 @@ if(HOUND_DORA_ROOT)
   target_compile_options(dora_io PRIVATE -w)
   find_package(ackermann_msgs REQUIRED)
   find_package(std_msgs REQUIRED)
-  ament_target_dependencies(dora_io PUBLIC ackermann_msgs geometry_msgs nav_msgs std_msgs)  # message types of dora_io.hpp
+  ament_target_dependencies(dora_io PUBLIC ackermann_msgs diagnostic_msgs geometry_msgs nav_msgs std_msgs)  # message types of dora_io.hpp
   target_compile_features(dora_io PUBLIC cxx_std_17)
   target_link_libraries(dora_io PUBLIC ${HOUND_DORA_ROOT}/target/release/libdora_node_api_cxx.a ${ARROW_LIB} pthread dl z)
   set(DORA_IO dora_io)
@@ -413,6 +413,13 @@ if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
     target_compile_features(test_traversable PRIVATE cxx_std_17)
     add_dependencies(test_traversable mesh_pf_rayquery_spv)
     add_test(NAME traversable COMMAND test_traversable)
+
+    add_executable(test_pf_start test/test_pf_start.cpp ${MESH_PF_SRCS})
+    target_include_directories(test_pf_start PRIVATE include ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_pf_start assimp::assimp Eigen3::Eigen Vulkan::Vulkan)
+    target_compile_features(test_pf_start PRIVATE cxx_std_17)
+    add_dependencies(test_pf_start mesh_pf_rayquery_spv)
+    add_test(NAME pf_start COMMAND test_pf_start)
   endif()
 
   add_executable(mesh_pf_node

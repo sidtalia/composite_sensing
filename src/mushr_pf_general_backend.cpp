@@ -13,6 +13,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace composite_sensing
 {
@@ -54,6 +55,17 @@ Eigen::Vector3d quat_to_rotvec(Eigen::Quaterniond q)
   }
   const Eigen::AngleAxisd aa(q);
   return aa.axis() * aa.angle();
+}
+
+/** Element i (from 1) of the Halton sequence in this base, in (0, 1). */
+double halton(size_t i, size_t base)
+{
+  double f = 1.0, r = 0.0;
+  for (; i > 0; i /= base) {
+    f /= static_cast<double>(base);
+    r += f * static_cast<double>(i % base);
+  }
+  return r;
 }
 
 double log_sum_exp(const std::vector<double> & v)
@@ -153,30 +165,50 @@ void MushrPfGeneralBackend::compute_permissible()
 
 void MushrPfGeneralBackend::place_on_cells(const std::vector<Cell> & cells, size_t n)
 {
-  // mushr initialize_global() / set_particles(): every k-th permissible cell, angle_step headings at i * 2pi / H.
-  n = std::max<size_t>(1, n);
-  particles_.assign(n, {});
-  const double w = 1.0 / static_cast<double>(n);
+  // Halton sequence over x, y (bases 2, 3) and heading (base 5): even cover, and every sample has its own heading.
+  // Samples off the drivable cells are dropped; a column with several floors gets one particle on each.
+  particles_.clear();
   if (cells.empty()) {
-    for (auto & p : particles_) {
-      p.weight = w;
-    }
     return;
   }
-  const size_t H = static_cast<size_t>(std::max(1, cfg_.mushr.init_headings));
-  const size_t m = (n + H - 1) / H;  // positions per heading
-  const size_t len = cells.size();
-  const size_t step = H * (len / n);  // permissible_step = angle_step * int(len / N)
-  for (size_t i = 0; i < n; ++i) {
-    const size_t h = i / m;
-    const size_t j = i % m;
-    const size_t idx = step > 0 ? std::min(len - 1, j * step) : (j * len / m) % len;
-    const Cell & c = cells[idx];
-    Particle & p = particles_[i];
-    p.p = c.p;
-    p.q = (c.tilt * rot_z(static_cast<double>(h % H) * 2.0 * kPi / static_cast<double>(H))).normalized();
-    p.weight = w;
-    p.logw = 0.0;
+  const double g = std::max(1e-3, cfg_.mushr.init_grid_m);
+  Eigen::Vector2d lo = cells[0].p.head<2>(), hi = lo;
+  for (const auto & c : cells) {
+    lo = lo.cwiseMin(c.p.head<2>());
+    hi = hi.cwiseMax(c.p.head<2>());
+  }
+  lo.array() -= g / 2;  // cell centres -> edges
+  hi.array() += g / 2;
+  const auto key = [&](double x, double y) {
+      return (static_cast<int64_t>((y - lo.y()) / g) << 32) | static_cast<int64_t>((x - lo.x()) / g);
+    };
+  std::unordered_map<int64_t, std::vector<const Cell *>> columns;
+  for (const auto & c : cells) {
+    columns[key(c.p.x(), c.p.y())].push_back(&c);
+  }
+  particles_.reserve(n);
+  for (size_t i = 1; particles_.size() < n && i < 200 * n; ++i) {  // the limit only matters for a few far-apart cells
+    const double x = lo.x() + halton(i, 2) * (hi.x() - lo.x());
+    const double y = lo.y() + halton(i, 3) * (hi.y() - lo.y());
+    const auto column = columns.find(key(x, y));
+    if (column == columns.end()) {
+      continue;
+    }
+    const Eigen::Quaterniond heading = rot_z(2.0 * kPi * halton(i, 5));
+    for (const Cell * c : column->second) {
+      if (particles_.size() == n) {
+        break;
+      }
+      const Eigen::Vector3d up = c->tilt * Eigen::Vector3d::UnitZ();
+      const double dx = x - c->p.x(), dy = y - c->p.y();
+      Particle p;
+      p.p = {x, y, c->p.z() - (up.x() * dx + up.y() * dy) / up.z()};
+      p.q = (c->tilt * heading).normalized();
+      particles_.push_back(p);
+    }
+  }
+  for (auto & p : particles_) {
+    p.weight = 1.0 / static_cast<double>(particles_.size());
   }
 }
 
@@ -189,7 +221,8 @@ void MushrPfGeneralBackend::clear_confidence()
 void MushrPfGeneralBackend::global_init()
 {
   std::lock_guard<std::mutex> lock(mu_);
-  place_on_cells(permissible_, static_cast<size_t>(std::max(1, cfg_.num_particles)));
+  place_on_cells(permissible_, static_cast<size_t>(std::max(1, cfg_.mushr.init_samples)));
+  score_samples_ = true;
   initialized_ = true;
   anneal_t_s_ = 0.0;
   tracking_ = false;
@@ -217,6 +250,7 @@ void MushrPfGeneralBackend::seed_from_pose(
     p.weight = w;
     p.logw = 0.0;
   }
+  score_samples_ = false;
   initialized_ = true;
   anneal_t_s_ = 0.0;
   tracking_ = true;
@@ -318,10 +352,10 @@ void MushrPfGeneralBackend::motion_update(
   }
 }
 
-size_t MushrPfGeneralBackend::select_beams(const LidarFrame & cloud)
+size_t MushrPfGeneralBackend::select_beams(const LidarFrame & cloud, int beams)
 {
   // mushr lidar_cb with exclude_max_range_rays: keep 0.01 < r < max range, then ray_count evenly spaced rays.
-  const size_t want = static_cast<size_t>(std::max(1, cfg_.beam_samples));
+  const size_t want = static_cast<size_t>(std::max(1, beams));
   const double rmax = cfg_.max_ray_range_m;
   std::vector<size_t> valid;
   valid.reserve(cloud.points.size());
@@ -404,14 +438,14 @@ size_t MushrPfGeneralBackend::select_beams(const LidarFrame & cloud)
   return pick.size();
 }
 
-void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
+void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud, int beams)
 {
   using Clock = std::chrono::steady_clock;
   const auto ms = [](Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   const auto t_fill0 = Clock::now();
-  const size_t n_samp = select_beams(cloud);
+  const size_t n_samp = select_beams(cloud, beams);
   last_beams_ = n_samp;
   if (n_samp == 0) {
     return;
@@ -479,19 +513,19 @@ void MushrPfGeneralBackend::sensor_update(const LidarFrame & cloud)
     (lse - std::log(static_cast<double>(n_part))) / (squash_eff_ * static_cast<double>(n_samp));
 }
 
-void MushrPfGeneralBackend::resample()
+void MushrPfGeneralBackend::resample(size_t M)
 {
-  // mushr ReSampler.resample_low_variance(), every scan.
-  const size_t M = particles_.size();
-  std::vector<double> cdf(M);
+  // mushr ReSampler.resample_low_variance(), every scan. M: how many particles come out.
+  const size_t N = particles_.size();
+  std::vector<double> cdf(N);
   double c = 0.0;
-  for (size_t i = 0; i < M; ++i) {
+  for (size_t i = 0; i < N; ++i) {
     c += particles_[i].weight;
     cdf[i] = c;
   }
   if (std::abs(c - 1.0) > 1e-6) {  // mushr: "resolve issue of 0 weights": uniform, no resample
     for (auto & p : particles_) {
-      p.weight = 1.0 / static_cast<double>(M);
+      p.weight = 1.0 / static_cast<double>(N);
     }
     return;
   }
@@ -502,7 +536,7 @@ void MushrPfGeneralBackend::resample()
   size_t cnt = 0;
   for (size_t idx = 0; idx < M; ++idx) {
     const double bin = static_cast<double>(idx) * avg + r;
-    while (cnt + 1 < M && bin >= cdf[cnt]) {
+    while (cnt + 1 < N && bin >= cdf[cnt]) {
       ++cnt;
     }
     next[idx] = particles_[cnt];
@@ -569,7 +603,7 @@ void MushrPfGeneralBackend::start_regional()
   // mushr_regional_rounds scans, the best N / regions are kept, then the survivors are concatenated.
   std::vector<Cell> sorted = permissible_;
   std::stable_sort(sorted.begin(), sorted.end(), [](const Cell & a, const Cell & b) { return a.p.y() < b.p.y(); });
-  const size_t R = static_cast<size_t>(std::max(1, cfg_.mushr.regions));
+  const size_t R = std::min(sorted.size(), static_cast<size_t>(std::max(1, cfg_.mushr.regions)));
   const size_t sz = std::max<size_t>(1, sorted.size() / R);
   regions_.assign(R, {});
   for (size_t i = 0; i < R; ++i) {
@@ -590,7 +624,7 @@ void MushrPfGeneralBackend::start_regional()
 void MushrPfGeneralBackend::regional_step()
 {
   if (++region_round_ < cfg_.mushr.regional_rounds) {
-    resample();
+    resample(particles_.size());
     return;
   }
   // Keep the best N / R by this scan's weights (mushr argsorts the weights after resampling, where they are all
@@ -635,6 +669,15 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   }
   last_stamp_ns_ = cloud.timestamp_ns;
 
+  if (score_samples_) {  // the first scan of a global start: weigh every sample once, go on with the likely ones
+    sensor_update(cloud, cfg_.mushr.init_beams);
+    if (last_beams_ == 0) {
+      return std::nullopt;
+    }
+    resample(static_cast<size_t>(std::max(1, cfg_.mushr.init_particles)));
+    score_samples_ = false;
+  }
+
   const FixNoise fn = fix_noise();
   anneal_t_s_ += dt;
   motion_update(dt, odom, fn, particles_);
@@ -645,7 +688,7 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
   }
   const auto t1 = std::chrono::steady_clock::now();
   last_timing_.motion_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  sensor_update(cloud);
+  sensor_update(cloud, cfg_.beam_samples);
   const auto t2 = std::chrono::steady_clock::now();
   last_timing_.sensor_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
   last_timing_.resample_ms = 0.0;
@@ -661,7 +704,8 @@ std::optional<PoseMap> MushrPfGeneralBackend::localize(const LidarFrame & cloud,
     return std::nullopt;
   }
   const PoseMap mean = mean_pose();
-  resample();
+  resample(anneal_t_s_ < cfg_.mushr.init_particles_s ?
+    particles_.size() : static_cast<size_t>(std::max(1, cfg_.num_particles)));
   last_timing_.resample_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
 
   // mushr: moving average (CONF_HISTORY_SIZE) of the fit; too low -> kidnapped

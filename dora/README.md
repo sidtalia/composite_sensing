@@ -50,6 +50,7 @@ ros2 run composite_sensing dataflow.py config.json out/ && dora run out/dataflow
 - The first camera leads: YOLOE runs when its image arrives, with the newest one of the others. Its engine is built for a fixed number of cameras.
 - The mapper's `use_lidar_motion_compensation` must stay off: the cloud is already deskewed.
 - With a `mesh_pf` node its `map_odom` goes to the mapper too. It places the mapper's prior map and no-go zones, so these and the PF's mesh must be in one frame.
+- **PF start**: the first scan weighs `mushr_init_samples` (65536) Halton samples of x, y and heading on the drivable ground of `init_bb`, about 40 ms once. 4096 particles go on for 3 s, then `num_particles`. In a 30 x 30 m box about 9 of 10 starts end right; keep the box small, since similar-looking places stay possible.
 - **Lost PF**: the PF judges its own fit to the mesh, averaged over 3 s. Below `mushr_kidnap_log_conf_per_beam` (-5.65) it is lost and searches `init_bb` again (about 13 s). It sends `map_odom` only after the fit was above `mushr_found_log_conf_per_beam` (-5.1); `status.found` says so. `init_bb` must cover the whole drive.
 - dora starts no node before all have connected, and a node that ends before that stops them all, the FCU node too. So every node connects first, and loads its model or opens its device after that. YOLOE and the mapper are started again when they crash; the others run on meanwhile.
 - `local_map` has no ROS form yet, so a planner that reads the ROS topic does not see this map.

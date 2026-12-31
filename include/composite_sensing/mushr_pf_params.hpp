@@ -33,7 +33,10 @@ void read_mushr_pf_params(MushrPfParams & m, D d, I i, B b)
   m.squash = d("mushr_squash", m.squash);
   m.squash_ref_beams = d("mushr_squash_ref_beams", m.squash_ref_beams);
   m.init_grid_m = d("mushr_init_grid_m", m.init_grid_m);
-  m.init_headings = i("mushr_init_headings", m.init_headings);
+  m.init_samples = i("mushr_init_samples", m.init_samples);
+  m.init_beams = i("mushr_init_beams", m.init_beams);
+  m.init_particles = i("mushr_init_particles", m.init_particles);
+  m.init_particles_s = d("mushr_init_particles_s", m.init_particles_s);
   m.base_height_m = d("mushr_base_height_m", m.base_height_m);
   m.init_max_slope_deg = d("mushr_init_max_slope_deg", m.init_max_slope_deg);
   m.init_clearance_m = d("mushr_init_clearance_m", m.init_clearance_m);

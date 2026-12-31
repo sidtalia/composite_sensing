@@ -19,6 +19,7 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#include "composite_sensing/timings.hpp"
 #endif
 
 namespace composite_sensing
@@ -651,6 +652,7 @@ struct LioCore
         break;
       }
     }
+    const hound_mapping::Timed timed("move the shared map");
     const double ms_snap = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - ts).count();
     const Eigen::Isometry3d C = T_new[n - 1] * old[n - 1].inverse();
@@ -874,6 +876,7 @@ struct LioCore
       }
       return false;
     }
+    const hound_mapping::Timed timed("FAST-LIO scan");
     PendingScan scan = std::move(pending.front());
     pending.pop_front();
     lidar_beg = scan.beg;

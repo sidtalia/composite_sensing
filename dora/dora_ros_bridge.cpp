@@ -48,6 +48,8 @@ private:
       forward<sensor_msgs::msg::PointCloud2>(m, topic);
     } else if (m.type == "f64_array") {
       forward<std_msgs::msg::Float64MultiArray>(m, topic);
+    } else if (m.type == "diagnostics") {
+      forward<diagnostic_msgs::msg::DiagnosticArray>(m, topic);
     } else if (m.type == "u8") {
       forward<std_msgs::msg::UInt8>(m, topic);
     } else if (m.type == "path") {

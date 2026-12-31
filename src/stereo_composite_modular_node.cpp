@@ -18,6 +18,7 @@
 #include "composite_sensing/realsense_camera_device.hpp"
 #ifdef HAVE_DORA
 #include "composite_sensing/fake_sensor.hpp"
+#include "composite_sensing/timings.hpp"
 #endif
 
 namespace composite_sensing {
@@ -793,6 +794,7 @@ void StereoCompositeModularNode::capture_loop()
     try {
       if (enable_vslam_ && vslam_) {
         // Always Track for compute load even when odom_source=gt.
+        const hound_mapping::Timed timed("cuVSLAM");
         vslam_pose = vslam_->track(stereo);
       }
     } catch (const std::exception & e) {
@@ -1076,6 +1078,7 @@ void StereoCompositeModularNode::odom_worker()
         gt_pose = slot_.gt_pose;
       }
     }
+    const hound_mapping::Timed timed("send odometry");
     publish_odom_tf(stamp, pose, twist);
     if (has_gt) {
       publish_gt_odom(stamp, gt_pose);
@@ -1107,6 +1110,7 @@ void StereoCompositeModularNode::color_worker()
       img = slot_.color_image;
     }
 
+    const hound_mapping::Timed timed("undistort and send color");
     if (color_undistort_.ready()) {
       color_undistort_.apply(&img);
       auto info = color_undistort_.pinhole_info();

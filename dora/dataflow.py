@@ -8,7 +8,8 @@ CONFIG.json:
           {id: {"kind": yoloe | mapping, "path": perception_models' scripts/dora_yoloe | hound_mapping_dora, "params": {its config}}}
           {id: {"kind": nav, "path": hound_nav's checkout, "params": {its config}}}: four nodes, ID_mission (waypoints -> goal),
           ID_manager, ID_planner, ID_controller; the drive command goes to the FCU node
-          {id: {"kind": commands, "path": hound_core's scripts/dora_commands}}: what an operator types, to the node it is for
+          {id: {"kind": commands, "path": hound_core's scripts/dora_commands}}: what an operator types, to the node it is for;
+          it also reads the health of all nodes
   mounts  {child frame: {"parent", "xyz" (m), "rpy" (deg)}}: where the cameras sit; the lidar node knows its own mount
   bridge  true (default): every output also as its ROS topic (dora_ros_bridge)
   record  a new directory: the nodes send their raw sensor data and a record.py per node writes it there
@@ -35,9 +36,10 @@ KINDS = {  # executable, default ROS name, outputs
              "rc", "gps_satellites", "gps_fix_type", "gps_h_acc", "diagnostics", "control_state", "control_limits", "vesc",
              "rtcm", "tf", "health", "mavlink", "mavlink_tx"]),
     "nn_depth": ("ess_depth_node", "ess_depth", ["health"]),
-    "mesh_pf": ("mesh_pf_dora", "mesh_pf", ["mesh_pose", "map_odom", "status", "particles"]),
+    "mesh_pf": ("mesh_pf_dora", "mesh_pf", ["mesh_pose", "map_odom", "status", "particles", "health"]),
 }
-OTHER = {"yoloe": ["masks", "soft_maps", "mask_bits"], "mapping": ["local_map", "mask_map", "feature_map"],  # other packages
+OTHER = {"yoloe": ["masks", "soft_maps", "mask_bits", "health"],  # other packages
+         "mapping": ["local_map", "mask_map", "feature_map", "health"],
          "nav": [], "commands": ["ekf_reset", "play_tune", "map_clear", "save_layer_cake", "goal",
                                   "global_localization"]}
 NOT_ROS = {"ir", "color_raw", "depth_raw", "mavlink", "mavlink_tx", "status", "particles"}  # no ROS form
@@ -177,11 +179,13 @@ def build(cfg, out_dir, lib_dir):
                     ("controller", "noros/controller.py",
                      {**slow, "map": newest(f"{i}_manager/map"), "track": newest(f"{i}_manager/track")}, ["drive_command"])):
                 flow.append({"id": f"{i}_{part}", "path": f"{n['path']}/hound_nav/{script}",
-                             "env": {"HOUND_NAV_CONFIG": str(file)}, "inputs": inputs, "outputs": outs,
+                             "env": {"HOUND_NAV_CONFIG": str(file)}, "inputs": inputs, "outputs": outs + ["health"],
                              "restart_policy": "on-failure"})  # the FCU node stops the car while no command comes
             continue
         elif n["kind"] == "commands":
-            inputs, env = dict(tick), {}
+            healthy = [k for k, m in nodes.items() if m["kind"] in KINDS or m["kind"] in ("yoloe", "mapping")]
+            healthy += [f"{nav}_{part}" for part in ("mission", "manager", "planner", "controller")] if nav else []
+            inputs, env = tick | {f"health_{k}": edge(k, "health") for k in healthy}, {}
         else:
             continue
         flow.append({"id": i, "path": n["path"], "env": env, "inputs": inputs, "outputs": OTHER[n["kind"]],

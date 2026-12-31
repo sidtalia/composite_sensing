@@ -6,6 +6,7 @@
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <rclcpp/clock.hpp>
 #include <rclcpp/logging.hpp>
+#include "composite_sensing/timings.hpp"
 
 namespace composite_sensing::fcu
 {
@@ -53,6 +54,7 @@ void LlRunner::loop(FcuBus & bus, std::atomic<bool> & running)
     if (controller_ == nullptr) {
       continue;
     }
+    const hound_mapping::Timed timed("control step");
 
     // Only new samples, so that the controller can tell a silent input from a steady one.
     uint64_t seq = 0;

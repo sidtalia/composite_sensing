@@ -15,6 +15,7 @@
 #include "composite_sensing/livox_lidar_device.hpp"
 #ifdef HAVE_DORA
 #include "composite_sensing/fake_sensor.hpp"
+#include "composite_sensing/timings.hpp"
 #endif
 
 namespace composite_sensing
@@ -492,6 +493,7 @@ void LidarMeshCompositeNode::capture_loop()
 void LidarMeshCompositeNode::emit_lio(const std::vector<FastLioScan> & scans)
 {
   for (const auto & scan : scans) {
+    const hound_mapping::Timed timed("send cloud and pose");
     if (publish_cloud_) {
       publish_cloud(scan.cloud, cloud_pub_);
       ++clouds_published_;

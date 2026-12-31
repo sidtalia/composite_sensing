@@ -13,6 +13,7 @@
 //   /tf_static map<-odom  -> output "map_odom" (transform: stamp_ns, parent, child, pose [7]); also kept in the node's
 //                            own BufferCore, as the ROS node's listener receives its own /tf_static
 //   (new) output "status"  one per cloud handled (lockstep for tests): stamp_ns, localized, published, mode, beams, ms
+//   (new) output "health" 2 Hz while clouds come: "diagnostics" with p50 and p95 of the steps
 //   ros now() (sim time)  -> the newest stamp seen on "lidar" / "odom"
 //   lookupTransform(..., timeout 0.05 s) -> a cloud waits (<= 50 ms wall, input "tick" drives the check) until odom
 //                            reaches its stamp, then the same lookup / fall-back-to-latest as the ROS node.
@@ -45,6 +46,7 @@
 #include "composite_sensing/map_odom_lowpass.hpp"
 #include "composite_sensing/mushr_pf_general_backend.hpp"
 #include "composite_sensing/mushr_pf_params.hpp"
+#include "composite_sensing/timings.hpp"
 #include "composite_sensing/lidar_device.hpp"
 #include "dora_msg.hpp"
 
@@ -419,6 +421,24 @@ private:
           "mesh_pf_particles", {
             {"stamp_ns", dm::arr_i64(m.body["stamp_ns"].i64())},
             {"xyzyaw", dm::arr_nd(particles_buf_.data(), particles_buf_.size() * sizeof(float), {np, 4}, "<f4")}}));
+    }
+    if (st_.localized) {
+      auto & times = hound_mapping::Timings::get();
+      times.add("scan, all of it", st_.t.localize_ms);
+      times.add("move the particles", st_.t.motion_ms);
+      times.add("ray casting", st_.t.raycast_ms);
+      times.add("weights", st_.t.weight_ms);
+      times.add("resample", st_.t.resample_ms);
+    }
+    if (thr_health_.ok(500)) {
+      const bool lost = st_.localized && !st_.t.found;
+      io_->send(
+        "health", dm::encode(
+          "diagnostics", {
+            {"topic", dm::arr_str("/composite_sensing/health")},
+            {"stamp_ns", dm::arr_i64(now_ns_)},
+            {"status", dm::arr_list({dm::arr_status(
+              "mesh_pf", lost ? 1 : 0, lost ? "searches its position" : "ok", hound_mapping::Timings::get().values())})}}));
     }
     io_->send(
       "status", dm::encode(
@@ -814,7 +834,7 @@ private:
   bool have_odom_{false};
   std::optional<dm::Message> pending_;
   Clock::time_point pending_since_{};
-  Throttle thr_seed_odom_, thr_seed_tf_, thr_delta_, thr_infer_, thr_map_odom_, thr_odom_gap_;
+  Throttle thr_seed_odom_, thr_seed_tf_, thr_delta_, thr_infer_, thr_map_odom_, thr_odom_gap_, thr_health_;
 };
 
 }  // namespace composite_sensing

@@ -20,6 +20,7 @@
 
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include "composite_sensing/timings.hpp"
 
 namespace composite_sensing::fcu
 {
@@ -284,6 +285,7 @@ void EkfRunner::loop(FcuBus & bus, std::atomic<bool> & running)
     if (!bus.imu.wait_new(last_seq, imu, running)) {
       break;
     }
+    const hound_mapping::Timed timed("EKF step");
     const uint32_t t_ms =
       (imu.time_boot_ms != 0U) ? imu.time_boot_ms : stamp_ms(imu.stamp);
     float imu_dt = 0.005f;

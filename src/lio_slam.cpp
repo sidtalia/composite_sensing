@@ -37,6 +37,7 @@
 #include <pcl/point_types.h>
 
 #include <fast_gicp/gicp/fast_vgicp_cuda.hpp>
+#include "composite_sensing/timings.hpp"
 
 namespace composite_sensing
 {
@@ -473,6 +474,7 @@ struct LioSlam::Impl
         queue.pop_front();
       }
       try {
+        const hound_mapping::Timed timed("LioSlam keyframe");
         add_keyframe(std::move(job));
       } catch (const std::exception & e) {
         set_error(std::string("pose graph: ") + e.what());
@@ -937,6 +939,7 @@ struct LioSlam::Impl
     if (!kfs[static_cast<size_t>(j)].gpu) {
       return false;
     }
+    const hound_mapping::Timed timed("LioSlam loop check");
     const auto t0 = std::chrono::steady_clock::now();
     Eigen::Isometry3d T;
     IcpQuality q;

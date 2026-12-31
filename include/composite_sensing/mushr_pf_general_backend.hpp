@@ -33,7 +33,8 @@ namespace composite_sensing
  *    in range bins of mushr_range_res_m. A miss is a max-range expected return (range_libc semantics).
  *  - combine: weight = prod_rays p(r|d) ^ squash_eff (in log space; one GPU pass over particles x beams).
  *    The sensor update overwrites the weights (range_libc eval_sensor_model), then low-variance resampling every scan.
- *  - init: drivable cells x mushr_init_headings, every k-th cell, as mushr's free-cell init. A cell is a down-cast
+ *  - init: mushr_init_samples Halton samples of x, y and heading on the drivable cells. The first scan weighs them
+ *    all; mushr_init_particles drawn from them go on for mushr_init_particles_s. A cell is a down-cast
  *    hit on any level (every floor) that faces up, has clearance to the surface above, and lies on a traversable
  *    triangle (<map>.traversable, one byte per triangle, written by make_traversable; required).
  *    Optional kidnapped detection (moving mean of the mean weight) + regional global localization.
@@ -104,9 +105,9 @@ private:
   /** The fixed noises at anneal_t_s_ after the last (re)initialisation (annealed from init_* to the tracking values). */
   FixNoise fix_noise() const;
   void motion_update(double dt, const std::vector<OdomStep> & odom, const FixNoise & fn, std::vector<Particle> & ps);
-  size_t select_beams(const LidarFrame & cloud);
-  void sensor_update(const LidarFrame & cloud);
-  void resample();
+  size_t select_beams(const LidarFrame & cloud, int beams);
+  void sensor_update(const LidarFrame & cloud, int beams);
+  void resample(size_t M);
   PoseMap mean_pose() const;
   void clear_confidence();
   void start_regional();
@@ -130,6 +131,7 @@ private:
 
   bool initialized_{false};
   bool tracking_{false};
+  bool score_samples_{false};  // particles_ are the samples of a global start, not weighed yet
   double anneal_t_s_{0.0};  // time since the last (re)initialisation, for the noise annealing
   int64_t last_stamp_ns_{0};
   size_t last_beams_{0};

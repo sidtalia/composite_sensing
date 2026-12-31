@@ -47,9 +47,13 @@ struct MushrPfParams
   /** weight = prod(p)^(squash * squash_ref_beams / beams): mushr's prod(p)^0.2 over ~60 rays, at any beam count. */
   double squash{0.2};
   double squash_ref_beams{60.0};
-  /** Global init: drivable cells (down-cast hits on up-facing faces in init_bb) x headings, as mushr's free cells. */
+  /** Global init: Halton samples of x, y and heading on the drivable cells (down-cast hits on up-facing faces in
+   *  init_bb). The first scan weighs all of them, then init_particles go on for init_particles_s. */
   double init_grid_m{0.25};
-  int init_headings{4};
+  int init_samples{65536};
+  int init_beams{256};         // for that first weighing
+  int init_particles{4096};
+  double init_particles_s{3.0};
   double base_height_m{0.42};   // base_link above the ground (Hound, dbxle_2_0.xml)
   double init_max_slope_deg{30.0};
   /** Global init looks at every surface down each column; one below another counts only with this much free space up
