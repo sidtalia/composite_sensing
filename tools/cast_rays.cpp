@@ -6,7 +6,7 @@
 //   G=glslangValidator; I=<Vulkan-Headers>/include; S=shaders; B=<build dir>
 //   $G -V $S/mesh_rayquery.comp --target-env vulkan1.2 --vn kMeshRayquerySpv -o $B/mesh_rayquery.spv.h
 //   $G -V $S/mesh_pf_weights.comp --target-env vulkan1.2 --vn kMeshPfWeightsSpv -o $B/mesh_pf_weights.spv.h
-//   g++ -O2 -std=c++17 -Iinclude -I$B -I$I dora/fakesensor/cast_rays.cpp src/vulkan_mesh_raycaster.cpp -lvulkan
+//   g++ -O2 -std=c++17 -Iinclude -I$B -I$I tools/cast_rays.cpp src/vulkan_mesh_raycaster.cpp -lvulkan
 //     -o $B/cast_rays
 #include <cstdint>
 #include <cstdio>

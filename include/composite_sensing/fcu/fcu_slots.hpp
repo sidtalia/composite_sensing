@@ -325,7 +325,6 @@ struct FcuBus
   LatestSlot<ExtNavSample> ext_nav;  // cuVSLAM
   LatestSlot<ExtNavSample> lio;  // FAST-LIO
   LatestSlot<ApLocalPoseSample> ap_local;
-  LatestSlot<ManualControlCmd> manual_cmd;
   LatestSlot<VescSample> vesc;
   LatestSlot<EkfNavSample> ekf_nav;
   /** The EKF has not started, or had neither pose nor velocity for a while. Only a reset ends the second. */

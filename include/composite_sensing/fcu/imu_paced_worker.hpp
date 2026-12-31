@@ -67,8 +67,6 @@ public:
     loop_ = nullptr;
   }
 
-  std::atomic<bool> & running_flag() {return running_;}
-
 private:
   FcuBus * bus_{nullptr};
   int cpu_{-1};

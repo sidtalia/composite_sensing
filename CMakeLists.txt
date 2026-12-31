@@ -175,10 +175,6 @@ ament_target_dependencies(ess_depth_node rclcpp diagnostic_msgs sensor_msgs geom
 target_link_libraries(ess_depth_node ess_depth_backend ${DORA_IO})
 target_compile_features(ess_depth_node PUBLIC cxx_std_17)
 
-add_executable(ess_bench src/ess_bench.cpp)
-target_link_libraries(ess_bench ess_depth_backend)
-target_compile_features(ess_bench PUBLIC cxx_std_17)
-
 add_executable(depth_cloud_node src/depth_cloud_node.cpp)
 ament_target_dependencies(depth_cloud_node rclcpp sensor_msgs tf2 tf2_ros)
 target_compile_features(depth_cloud_node PUBLIC cxx_std_17)
@@ -616,7 +612,6 @@ endif()
 install(TARGETS
   stereo_composite_modular_node
   ess_depth_node
-  ess_bench
   depth_cloud_node
   DESTINATION lib/${PROJECT_NAME}
 )

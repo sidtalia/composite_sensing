@@ -21,7 +21,6 @@ class MapOdomLowpass
 {
 public:
   void set_tau(double tau_s) {tau_s_ = tau_s;}
-  double tau() const {return tau_s_;}
   void reset() {have_ = false;}
 
   tf2::Transform update(const tf2::Transform & raw, const tf2::Transform & odom_base, int64_t stamp_ns)

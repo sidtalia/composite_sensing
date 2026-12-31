@@ -115,5 +115,3 @@ The format is that of `perception_models/dora_io.py` and hound_mapping: a one-el
 | `ros` | any other ROS message: `ros_type`, `latched`, `data` = its CDR bytes. Only ROS-aware readers understand it |
 
 Every node needs the input `tick` from a dora timer: without it dora ends a node whose inputs are closed or missing. `dataflow.py` adds it.
-
-`fakesensor/` is the older lockstep test of `mesh_pf_dora` alone.

@@ -22,7 +22,6 @@ public:
     return (now - last_).seconds() > threshold_s;
   }
 
-  bool has_stamp() const {return has_stamp_;}
   rclcpp::Time last() const {return last_;}
 
 private:
@@ -37,7 +36,6 @@ public:
   explicit SlewLimiter(float max_delta = 0.02f)
   : max_delta_(max_delta) {}
 
-  void set_max_delta(float max_delta) {max_delta_ = max_delta;}
   void reset(float value = 0.0f) {last_ = value;}
 
   float apply(float desired)

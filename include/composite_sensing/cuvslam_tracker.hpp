@@ -31,36 +31,6 @@ inline cuvslam::Pose rs_extrinsics_to_pose(const rs2_extrinsics & ex)
   return pose;
 }
 
-inline cuvslam::Camera make_cuvslam_camera(
-  const rs2_intrinsics & intr, const rs2_extrinsics * extrinsics_to_left = nullptr)
-{
-  cuvslam::Camera cam;
-  cam.size = {intr.width, intr.height};
-  cam.focal = {intr.fx, intr.fy};
-  cam.principal = {intr.ppx, intr.ppy};
-  // IR stereo on D455 is effectively rectified; use Pinhole like the Python path.
-  cam.distortion.model = cuvslam::Distortion::Model::Pinhole;
-  cam.distortion.parameters.clear();
-  if (extrinsics_to_left) {
-    cam.rig_from_camera = rs_extrinsics_to_pose(*extrinsics_to_left);
-  } else {
-    cam.rig_from_camera.rotation = {0.f, 0.f, 0.f, 1.f};
-    cam.rig_from_camera.translation = {0.f, 0.f, 0.f};
-  }
-  return cam;
-}
-
-inline cuvslam::Rig build_ir_stereo_rig(
-  const rs2_intrinsics & left_intr,
-  const rs2_intrinsics & right_intr,
-  const rs2_extrinsics & right_to_left)
-{
-  cuvslam::Rig rig;
-  rig.cameras.push_back(make_cuvslam_camera(left_intr, nullptr));
-  rig.cameras.push_back(make_cuvslam_camera(right_intr, &right_to_left));
-  return rig;
-}
-
 inline void fill_mono_image(
   cuvslam::Image & image,
   const void * pixels,
