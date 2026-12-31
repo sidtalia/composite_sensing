@@ -159,7 +159,10 @@ void MushrPfGeneralBackend::compute_permissible()
     stderr, "[mesh_pf] mushr PF: %zu drivable cells (grid %.2f m, init_bb)\n",
     permissible_.size(), g);
   if (permissible_.empty()) {  // a global start would put every particle at the map origin
-    throw std::runtime_error("no drivable surface inside init_bb");
+    char what[160];
+    std::snprintf(what, sizeof(what), "no drivable surface inside init_bb [%.1f %.1f %.1f, %.1f %.1f %.1f] of the map",
+      cfg_.init_bb[0], cfg_.init_bb[1], cfg_.init_bb[2], cfg_.init_bb[3], cfg_.init_bb[4], cfg_.init_bb[5]);
+    throw std::runtime_error(what);
   }
 }
 

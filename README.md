@@ -77,8 +77,8 @@ cuVSLAM paths, and exits non-zero if anything required is missing.
 `mesh_pf_node` / `mesh_pf_dora` need `libvulkan-dev` and `glslangValidator`
 at configure time (the shaders are compiled to SPIR-V) and a GPU with
 Vulkan ray query at run time; without them CMake skips the mesh PF. Run
-this script **before** the first `colcon build` of this package (see
-`hound_core/docs/context.md` §4b). After installing missing packages:
+this script **before** the first `colcon build` of this package
+(`hound_core/scripts/build_hound_stack.sh` does). After installing missing packages:
 `colcon build --packages-select composite_sensing --cmake-force-configure`.
 
 | Env | Effect |
@@ -88,7 +88,7 @@ this script **before** the first `colcon build` of this package (see
 
 cuVSLAM resolution order: env overrides → `/opt/cuvslam` → Isaac ROS Jazzy (`isaac_ros_nitros` + `libcuvslam.so`).
 
-Workspace siblings expected for lidar: `../Livox-SDK2` (built in `build/`), `../FAST_LIO`, `../fast_gicp`.
+Workspace siblings expected for lidar: `../Livox-SDK2` (built in `build/`), `../FAST_LIO` and `../fast_gicp`, both with their patch from `patches/`. `hound_core/scripts/clone_hound_stack.sh` gets and patches them.
 
 ## Build
 
@@ -128,7 +128,7 @@ ros2 run composite_sensing lidar_mesh_composite_node --ros-args \
 
 The filter starts with the first pose, or at once with `fuse_gps`. It takes the start speed and tilt from that pose message and the heading from the compass, so it can also start or be reset while driving. cuVSLAM velocity counts from the 20th FAST-LIO pose on (2 s).
 
-After 1 s with neither a pose nor a velocity the EKF counts as lost, also when they come back: the car holds in auto until an `ekf_reset` (`ros2 topic pub --once /hound_fcu_control/ekf_reset std_msgs/msg/Empty`). An EKF that has not started counts as lost too.
+After 1 s with neither a pose nor a velocity the EKF counts as lost, also when they come back: the car holds in auto until an `ekf_reset` (the alias of `hound_dora send ekf_reset`; in the ROS launch `clear_state`). An EKF that has not started counts as lost too.
 
 ## dora
 

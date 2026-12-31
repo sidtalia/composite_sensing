@@ -844,7 +844,16 @@ int main()
   const char * cfg = std::getenv("MESH_PF_CONFIG");
   composite_sensing::Params P(cfg ? cfg : "");
   dm::Node io;
-  composite_sensing::MeshPfDoraNode node(P, &io);
+  // Without a usable map the node stays up to say so, like the ROS node.
+  std::unique_ptr<composite_sensing::MeshPfDoraNode> node;
+  std::string start_error;
+  try {
+    node = std::make_unique<composite_sensing::MeshPfDoraNode>(P, &io);
+  } catch (const std::exception & e) {
+    start_error = std::string("NOT RUNNING: ") + e.what();
+    std::fprintf(stderr, "[mesh_pf] %s\n", start_error.c_str());
+  }
+  composite_sensing::Throttle thr_error;
   std::string id;
   dm::Message msg;
   for (;;) {
@@ -856,7 +865,18 @@ int main()
       if (id != "tick") {        // dora/timer sends a bare (non-message) array; anything else is a bug
         throw;
       }
-      node.on_input(id, dm::Message{});
+      if (node) {
+        node->on_input(id, dm::Message{});
+      } else if (thr_error.ok(500)) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+        io.send(
+          "health", dm::encode(
+            "diagnostics", {
+              {"topic", dm::arr_str("/composite_sensing/health")},
+              {"stamp_ns", dm::arr_i64(now_ns)},
+              {"status", dm::arr_list({dm::arr_status("mesh_pf", 2, start_error, {})})}}));
+      }
       continue;
     }
     if (ev == dm::Node::Ev::Stop) {
@@ -868,9 +888,13 @@ int main()
     if (id == "done") {          // test harness: the fake sensor is finished (dora/timer would keep us alive)
       break;
     }
-    node.on_input(id, msg);
+    if (node) {
+      node->on_input(id, msg);
+    }
   }
-  node.finish();
+  if (node) {
+    node->finish();
+  }
   if (const char * dump = std::getenv("HOUND_DUMP_PARAMS")) {
     P.dump_used(dump);
   }
