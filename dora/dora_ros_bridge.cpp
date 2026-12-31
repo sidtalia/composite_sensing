@@ -57,6 +57,9 @@ private:
       dora_decode(m, p);
       publisher<nav_msgs::msg::Path>(topic, m.body.has("latched") && m.body["latched"].boolean())->publish(p);
     } else if (m.type == "camera_frame") {
+      if (b.has("valid") && !b["valid"].boolean()) {
+        return;  // a blank image: ROS has no flag to say so
+      }
       auto image = publisher<sensor_msgs::msg::Image>(topic);
       auto info = publisher<sensor_msgs::msg::CameraInfo>(b["info_topic"].str());
       if (image->get_subscription_count() + info->get_subscription_count() > 0) {
