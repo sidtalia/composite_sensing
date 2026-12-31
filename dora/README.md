@@ -103,7 +103,7 @@ The format is that of `perception_models/dora_io.py` and hound_mapping: a one-el
 | `imu` | `accel`, `gyro` f64[3], `orientation` f64[4], `orientation_covariance` f64[9] |
 | `gps_fix` | `lat`, `lon`, `alt`, `status`, `service`, `covariance` f64[9], `covariance_type` |
 | `lidar_scan` | `points` f32[N,3], `intensity` f32[N], `time` f32[N] seconds after the stamp |
-| `camera_frame` | `name`, `rgb` u8[H,W,3] or `depth` f32[H,W] in m, `encoding`, `intrinsics` f64[3,3], `distortion_model`, `distortion`, `info_topic` |
+| `camera_frame` | `name`, `valid` (false: a black image, the camera gives none; pass it on, use nothing of it), `rgb` u8[H,W,3] or `depth` f32[H,W] in m, `encoding`, `intrinsics` f64[3,3], `distortion_model`, `distortion`, `info_topic` |
 | `stereo_frame` | `left`, `right` u8[H,W], `left_lens`, `right_lens` f64[9] = fx fy cx cy k1 k2 p1 p2 k3, `left_to_right` f64[12] = rotation by columns, translation |
 | `mavlink` | `msgid`, `data` u8[N], one packet as on the wire. A replay adds `shift_ns` |
 | `tf`, `static_tf` | `transforms`: list of `parent`, `child`, `stamp_ns`, `pose` |

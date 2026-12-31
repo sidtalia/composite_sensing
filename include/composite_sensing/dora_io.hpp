@@ -491,15 +491,16 @@ inline void dora_decode(const dm::Message & m, sensor_msgs::msg::PointCloud2 & m
   }
 }
 
-/** Depth goes out as metres (0 = no depth), color as RGB. */
+/** Depth goes out as metres (0 = no depth), color as RGB. Not valid: a blank image of a camera that gives none. */
 inline dm::ArrPtr dora_encode_frame(
   const sensor_msgs::msg::Image & im, const sensor_msgs::msg::CameraInfo & info, const std::string & camera,
-  const std::string & image_topic, const std::string & info_topic)
+  const std::string & image_topic, const std::string & info_topic, bool valid = true)
 {
   const int64_t h = im.height, w = im.width;
   auto f = dora_head(im.header, image_topic);
   f.push_back({"info_topic", dm::arr_str(info_topic)});
   f.push_back({"name", dm::arr_str(camera)});
+  f.push_back({"valid", dm::arr_bool(valid)});
   f.push_back({"encoding", dm::arr_str(im.encoding)});
   f.push_back({"intrinsics", dm::arr_nd(info.k.data(), 9 * sizeof(double), {3, 3}, "<f8")});
   f.push_back({"distortion_model", dm::arr_str(info.distortion_model)});

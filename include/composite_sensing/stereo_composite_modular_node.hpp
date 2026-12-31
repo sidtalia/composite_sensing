@@ -182,6 +182,7 @@ private:
   std::atomic<int64_t> last_ir_ns_{0};
   std::atomic<int64_t> last_color_ns_{0};
   std::atomic<int64_t> last_pose_ns_{0};
+  std::string start_error_;  // the camera did not start: only the health and blank images go out
   std::unique_ptr<HealthPublisher> health_;
   std::atomic<bool> running_{false};
   std::thread capture_thread_;

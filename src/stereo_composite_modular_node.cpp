@@ -70,6 +70,9 @@ int64_t steady_ns()
 
 std::string StereoCompositeModularNode::health() const
 {
+  if (!start_error_.empty()) {
+    return "NOT RUNNING: " + start_error_;
+  }
   std::string out;
   const auto check = [&out](bool on, int64_t last_ns, const char * what) {
       const double age = static_cast<double>(steady_ns() - last_ns) * 1e-9;
@@ -147,12 +150,27 @@ StereoCompositeModularNode::StereoCompositeModularNode(
       *this, "depth", camera_name_, base + image_name, base + "/camera_info", sensor_qos());
   }
 
-  start_pipeline();
-  publish_static_tfs();
+  try {
+    start_pipeline();
+    publish_static_tfs();
+  } catch (const std::exception & e) {
+    if (!started_by_dora()) {
+      throw;
+    }
+    // Stay up: without this camera's (blank) images YOLOE would not run for the others.
+    start_error_ = e.what();
+    RCLCPP_ERROR(get_logger(), "camera NOT RUNNING: %s", e.what());
+  }
 
   last_ir_ns_ = last_color_ns_ = last_pose_ns_ = steady_ns();
   health_ = std::make_unique<HealthPublisher>(*this, camera_name_, [this] {return health();});
   running_ = true;
+  if (!start_error_.empty()) {
+    if (enable_color_) {
+      color_thread_ = std::thread([this] { color_worker(); });
+    }
+    return;
+  }
   capture_thread_ = std::thread([this] { capture_loop(); });
   odom_thread_ = std::thread([this] { odom_worker(); });
   if (enable_color_) {
@@ -1092,6 +1110,7 @@ void StereoCompositeModularNode::color_worker()
     return;
   }
   uint64_t last_seq = 0;
+  int64_t last_blank_ns = 0;
 
   while (running_ && rclcpp::ok()) {
     sensor_msgs::msg::Image img;
@@ -1104,6 +1123,19 @@ void StereoCompositeModularNode::color_worker()
         break;
       }
       if (!slot_.has_color || slot_.color_seq == last_seq) {
+        lock.unlock();
+        // After 1 s without an image, as in health(). The wait above limits this to 10 Hz.
+        const int64_t now = steady_ns();
+        if (now - last_color_ns_ > 1000000000LL && (now - last_blank_ns) * 1e-9 >= 0.99 / color_publish_fps_) {
+          last_blank_ns = now;
+          std_msgs::msg::Header header;
+          header.stamp = get_clock()->now();
+          header.frame_id = color_optical_frame_;
+          color_pub_->publish_blank(header, color_width_, color_height_);
+          if (color_sync_role_ == "master") {  // the followers send nothing before the master's first stamp
+            color_sync_shm_.write_stamp_ns(static_cast<uint64_t>(rclcpp::Time(header.stamp).nanoseconds()));
+          }
+        }
         continue;
       }
       last_seq = slot_.color_seq;

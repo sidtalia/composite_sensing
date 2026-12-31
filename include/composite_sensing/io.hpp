@@ -117,6 +117,26 @@ public:
 #endif
   }
 
+  /** dora only: a black image marked "valid": false. YOLOE needs one image of every camera to run at all. */
+  void publish_blank(const std_msgs::msg::Header & header, int width, int height)
+  {
+#ifdef HAVE_DORA
+    if (started_by_dora()) {
+      sensor_msgs::msg::Image im;
+      im.header = header;
+      im.width = static_cast<uint32_t>(width);
+      im.height = static_cast<uint32_t>(height);
+      im.encoding = "rgb8";
+      im.step = im.width * 3;
+      im.data.assign(static_cast<size_t>(im.step) * im.height, 0);
+      DoraIo::get().send(
+        id_, dora_encode_frame(im, sensor_msgs::msg::CameraInfo(), camera_, image_topic_, info_topic_, false));
+    }
+#else
+    (void)header, (void)width, (void)height;
+#endif
+  }
+
 private:
   std::string id_, camera_, image_topic_, info_topic_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub_;

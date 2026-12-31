@@ -52,6 +52,8 @@ void frame(const std::string & encoding, size_t pixel_bytes, const char * what)
   info.d = {.1, .2, .3, .4, .5};
   info.distortion_model = "plumb_bob";
   dora_decode_frame(dm::decode(dora_encode_frame(im, info, "front", "/i", "/c")), im2, info2);
+  const auto blank = dm::decode(dora_encode_frame(im, info, "front", "/i", "/c", false));
+  check(!blank.body["valid"].boolean(), "a blank frame says that it is not valid");
   check(im2 == im && info2.k == info.k && info2.d == info.d && info2.width == 6 && info2.header == info.header, what);
 }
 }  // namespace
